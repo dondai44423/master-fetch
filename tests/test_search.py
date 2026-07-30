@@ -505,3 +505,79 @@ class TestSearchProxyValidation:
         finally:
             m._TEXT_ENGINES.clear()
             m._TEXT_ENGINES.update(original)
+
+
+# ─── find_similar BYOK failover ──────────────────────────────────────────────
+
+class TestFindSimilarBYOKFailover:
+
+    @staticmethod
+    def _stub_find_similar_dependencies(monkeypatch):
+        import master_fetch.search_api_keys as api_keys
+
+        async def fake_fetch_source(url, *, timeout):
+            return "Source topic", "Source text with enough words to derive a query."
+
+        async def fake_ensure_reranker():
+            return None
+
+        monkeypatch.setattr(api_keys, "get_byok_engines", lambda: {"serper": object, "tavily": object})
+        monkeypatch.setattr(search, "fetch_source_for_similar", fake_fetch_source)
+        monkeypatch.setattr(search, "ensure_reranker", fake_ensure_reranker)
+        monkeypatch.setattr(search, "get_reranker", lambda: None)
+        monkeypatch.setattr(search, "_intent_backends", lambda intent: [])
+
+    @pytest.mark.asyncio
+    async def test_retries_next_byok_provider_before_keyless_fallback(self, monkeypatch):
+        self._stub_find_similar_dependencies(monkeypatch)
+        calls = []
+
+        async def fake_multi_search(query, max_results, **kwargs):
+            calls.append(kwargs["engines"])
+            if kwargs["engines"] == ["serper"]:
+                return [], [EngineReport(name="serper", blocked=True)]
+            return [RawResult(
+                title="Fallback provider result",
+                url="https://candidate.example/result",
+                snippet="similar source topic",
+                source="tavily",
+                position=1,
+            )], [EngineReport(name="tavily", ok=True)]
+
+        monkeypatch.setattr(search, "multi_search", fake_multi_search)
+
+        response = await search.smart_search(
+            None, "ignored", mode="find_similar", url="https://source.example/article", cache_ttl=0,
+        )
+
+        assert calls == [["serper"], ["tavily"]]
+        assert response.engines_used == ["tavily"]
+        assert [result.title for result in response.results] == ["Fallback provider result"]
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_keyless_engines_after_all_byok_providers_fail(self, monkeypatch):
+        self._stub_find_similar_dependencies(monkeypatch)
+        calls = []
+
+        async def fake_multi_search(query, max_results, **kwargs):
+            selected_engines = kwargs["engines"]
+            calls.append(selected_engines)
+            if selected_engines != list(DEFAULT_ENGINES):
+                return [], [EngineReport(name=selected_engines[0], blocked=True)]
+            return [RawResult(
+                title="Keyless fallback result",
+                url="https://candidate.example/keyless-result",
+                snippet="similar source topic",
+                source="brave",
+                position=1,
+            )], [EngineReport(name="brave", ok=True)]
+
+        monkeypatch.setattr(search, "multi_search", fake_multi_search)
+
+        response = await search.smart_search(
+            None, "ignored", mode="find_similar", url="https://source.example/article", cache_ttl=0,
+        )
+
+        assert calls == [["serper"], ["tavily"], list(DEFAULT_ENGINES)]
+        assert response.engines_used == ["brave"]
+        assert [result.title for result in response.results] == ["Keyless fallback result"]
