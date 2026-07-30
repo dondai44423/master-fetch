@@ -1,6 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [13.0.0] - 2026-07-30
+
+Hound now runs on the **MCP 2026-07-28 specification** (Python SDK 2.x),
+and the deepest reliability pass in the project's history: every core
+module audited, 20+ bugs fixed from minor to critical. Continues from
+the locked `dondai1234` account; development now lives at
+`dondai44423/master-fetch`.
 
 ### Changed
 
@@ -11,32 +17,73 @@
   handler exceptions). `mcp` is pinned to `>=2,<3`; the Docker image pins
   its full dependency resolution via `constraints.txt`.
 
-### Fixed
+### Fixed (critical)
 
-- **Stealth escalation on transport failure**: an HTTP-tier network error
-  (status 0: TLS fingerprint block, connection reset, timeout) was accepted
-  as success (`0 < 400`) and returned without ever trying the stealthy
-  browser. Status 0 now escalates, except deterministic failures a browser
-  cannot fix either (DNS resolution, connection refused). A stealthy-tier
-  status 0 is likewise no longer silently accepted.
+- **Stealth tier silently dead on chromium-only Linux**: `_detect_chrome_channel`
+  treated a system `chromium` binary as Google Chrome and selected
+  `channel='chrome'`, which patchright resolves to `/opt/google/chrome/chrome`
+  only. Every stealthy fetch died at launch on chromium-only machines.
+  Detection now requires a real google-chrome binary, and a failed
+  `channel='chrome'` launch falls back to bundled Chromium.
+- **Escalation never fired on transport failure**: an HTTP-tier network
+  error (status 0: TLS fingerprint block, connection reset, timeout) was
+  accepted as success (`0 < 400`) and returned without ever trying the
+  stealthy browser. Status 0 now escalates, except deterministic failures
+  a browser cannot fix either (DNS resolution, connection refused). A
+  stealthy-tier status 0 is likewise no longer silently accepted.
+- **Server deadlock in auto-session creation**: an out-of-band session
+  creator triggered `close_session` inside `_sessions_lock`, which
+  re-acquires the same non-reentrant lock. The orphan session now closes
+  outside the lock.
+- **Fingerprint self-contradiction**: the random platform profile could
+  contradict the sent UA (Windows UA + MacIntel `navigator.platform` =
+  instant WAF flag). The profile is now chosen coherently from the UA's
+  OS before launch, and a Linux profile was added (none existed).
+- **`smart_crawl(sitemap=true)` crashed** with `UnboundLocalError` on
+  sites without a sitemap instead of returning the honest empty response.
+- **Cloudflare solver could recurse forever** on an unsolvable
+  challenge; capped at 3 attempts.
+
+### Fixed (reliability)
+
+- **Nested retry amplification**: `_http_with_retry` wrapped `self.get`'s
+  own retry loop, making 4x4 = 16 identical requests before escalation.
+  The inner loop is disabled in this path; deterministic transport errors
+  (DNS, refused) bail instantly instead of sleeping through backoff.
+- **SQLite lock contention**: `PRAGMA busy_timeout` was only applied to
+  the init connection; every operational connection raced to
+  `database is locked` under concurrent bulk writes. All connections now
+  get `busy_timeout=5000`.
+- **Browser crash during escalation** produced a raw exception instead of
+  the structured all-tiers-failed envelope; the stealthy tier is guarded.
+- **HTTP header casing**: response headers are normalized to lowercase so
+  JSON/PDF/image content-type detection never misses.
 - **MCP argument binding**: optional tool args omitted by the client (or
   sent as explicit `null`) now fall back to their declared defaults instead
   of leaking `None` through the binding layer. Flat arguments and the
   `options` bag are both accepted for every tool; top-level wins.
 - **`find_similar` BYOK failover**: when the first configured BYOK provider
   returns no results or is blocked, Hound now tries the remaining configured
-  providers sequentially before falling back to keyless search engines. This
-  matches regular search behavior and prevents an empty `find_similar` response
-  from a single exhausted provider.
-- **Focus heading sections**: A matching markdown heading now retains its full
-  section even when child blocks have no direct query-term overlap. Previously,
-  multiplying a zero BM25 score by the heading boost still yielded zero, so the
-  threshold could return the heading without its relevant content.
+  providers sequentially before falling back to keyless search engines.
+- **Focus heading sections**: a matching markdown heading now retains its
+  full section even when child blocks have no direct query-term overlap
+  (multiplying a zero BM25 score by the heading boost stayed zero).
 - `hound --reinstall` now lets pip reinstall dependencies on both POSIX and
   Windows, repairing missing or broken core dependencies and `[all]` extras.
 - **robots.txt caching**: an unreachable robots.txt is now cached as a miss
   (5-minute TTL) instead of being re-fetched on every URL check, and
   concurrent checks on the same domain share a single in-flight fetch.
+- `bulk_stealthy_fetch` no longer counts status 0 as successful;
+  `ElementWrapper.text_content` matches lxml subtree semantics.
+
+### Tests
+
+- 70+ new regression tests: MCP argument binding through the real mcp 2.x
+  protocol layer, status-0 escalation, deterministic-error bail-out,
+  session-lock deadlock, concurrent cache writers, fingerprint coherence,
+  sitemap-empty crawl, Chrome-channel detection + launch fallback.
+  817 total passing.
+
 
 ## [12.4.1] - 2026-07-24
 
