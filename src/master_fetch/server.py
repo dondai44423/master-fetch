@@ -196,22 +196,13 @@ AUTO_SESSION_IDLE_TIMEOUT = _env_int("HOUND_BROWSER_IDLE_TIMEOUT", 300)
 IDLE_CHECK_INTERVAL = 60  # How often to check for idle sessions (seconds)
 
 # MCP initialize `instructions` — injected into the agent's context ONCE on
-# connect by clients that support it. This is the connect-time mastery doc:
-# the #1 workflow, the gotchas, and when to use each tool. Kept tight (~300
-# tokens) since it is paid once, not per-turn-per-tool.
-HOUND_INSTRUCTIONS = """Hound: fetch · crawl · search the web. $0, no keys.
-
-Core workflow: mcp_smart_search (URLs + ranking, NOT content) -> mcp_smart_fetch the 1-2 best results with focus='<your question>'. focus= BM25-filters the page to relevant blocks - on a long page it saves 90% of the context. Never fetch every search result.
-
-Tools:
-- mcp_smart_fetch: any URL or PDF. Auto anti-bot (HTTP -> stealthy browser). focus='question' for targeted extraction; pages='1-5' for PDF sections (use table_of_contents ranges); urls=[...] for parallel bulk; actions=[{click/fill/scroll/wait}] to interact before extraction; is_truncated + offset/next_offset to paginate.
-- mcp_smart_search: keyless, 8+ backends merged + neural rerank. mode='find_similar' with url= for lookalike pages. BYOK keys (hound keys add) become primary with automatic fallback to keyless.
-- mcp_smart_crawl: same-domain multi-page walk. sitemap=true maps a whole site in one fetch, then crawl_urls=[...] fetches only the pages you need. focus= filters each page.
-- mcp_screenshot: PNG/JPEG of a URL (multimodal agents only).
-
-Signals: check content_ok before trusting content. page_type 'auth_wall'/'paywall' = switch sources, don't retry. Follow next_action - it names the optimal next call. Cloudflare Turnstile / DataDome / Akamai = unbypassable; switch sources instead of retrying.
-
-Anti-patterns: searching for something you already have a URL for (fetch it); one search per sub-fact (one broad search + targeted fetches); re-fetching with a different focus (focus is post-cache, free); force_fetcher pinning unless debugging."""
+# connect, then lost on the first context compaction. Deliberately near-
+# empty: durable guidance lives in the per-tool definitions, which are
+# re-injected every turn. Only the two signals an agent must never miss.
+HOUND_INSTRUCTIONS = (
+    "Hound tools: check content_ok before trusting content; "
+    "follow next_action for the next call."
+)
 
 class ResponseModel(BaseModel):
     """Request's response information structure."""
