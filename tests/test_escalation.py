@@ -134,3 +134,19 @@ class TestDeterministicNetError:
     def test_nonzero_status_never_deterministic(self):
         r = ResponseModel(url="x", status=403, content=[""], error="whatever")
         assert _is_deterministic_net_error(r) is False
+
+
+@pytest.mark.asyncio
+async def test_stealthy_exception_becomes_failure_envelope():
+    """A browser crash must not escape as a raw exception - the agent
+    needs the structured all-tiers-failed envelope with HTTP context."""
+    srv = MasterFetchServer()
+    with patch.object(srv, "_http_with_retry", new=AsyncMock(return_value=_http_error())), \
+         patch.object(srv, "_ensure_auto_session", new=AsyncMock(side_effect=RuntimeError("browser launch failed"))):
+        result = await srv._auto_escalate(
+            "https://example.com/", "markdown", None, True, True,
+            0, 0, True, False, 0, None, 30000, False,
+            False, False, False, None, None, None,
+        )
+    assert "all_failed" in result.escalation_path
+    assert result.content[0].startswith("[All fetch tiers failed")

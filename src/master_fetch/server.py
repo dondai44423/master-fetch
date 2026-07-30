@@ -2738,21 +2738,31 @@ class MasterFetchServer:
 
         errors.append(f"HTTP failed (status {result.status})")
         remaining = max(timeout - int((now() - start_time) * 1000), 5000)
-        # Playwright fixes the proxy when the browser context starts. Do not
-        # route a proxied request through the shared direct auto-session.
-        ssid = None if proxy else await self._ensure_auto_session("stealthy")
-        result = await self.stealthy_fetch(
-            url, extraction_type=extraction_type,
-            css_selector=css_selector, main_content_only=main_content_only,
-            use_trafilatura=use_trafilatura, headless=headless,
-            real_chrome=real_chrome, wait=wait, proxy=proxy,
-            timeout=remaining, network_idle=network_idle,
-            disable_resources=True,
-            solve_cloudflare=solve_cloudflare, block_webrtc=block_webrtc,
-            hide_canvas=hide_canvas, extra_headers=extra_headers,
-            useragent=useragent, cookies=cookies,
-            session_id=ssid,
-        )
+        try:
+            # Playwright fixes the proxy when the browser context starts. Do not
+            # route a proxied request through the shared direct auto-session.
+            ssid = None if proxy else await self._ensure_auto_session("stealthy")
+            result = await self.stealthy_fetch(
+                url, extraction_type=extraction_type,
+                css_selector=css_selector, main_content_only=main_content_only,
+                use_trafilatura=use_trafilatura, headless=headless,
+                real_chrome=real_chrome, wait=wait, proxy=proxy,
+                timeout=remaining, network_idle=network_idle,
+                disable_resources=True,
+                solve_cloudflare=solve_cloudflare, block_webrtc=block_webrtc,
+                hide_canvas=hide_canvas, extra_headers=extra_headers,
+                useragent=useragent, cookies=cookies,
+                session_id=ssid,
+            )
+        except Exception as e:
+            # A browser crash (session launch failure, patchright error)
+            # must surface as the structured all-tiers-failed envelope,
+            # not as a raw exception that loses the HTTP-tier context.
+            result = ResponseModel(
+                url=url, status=0, content=[],
+                fetcher_used="stealthy",
+                error=redact_api_key(str(e)[:200]),
+            )
         elapsed = (now() - start_time) * 1000
         result.duration_ms = elapsed
 
