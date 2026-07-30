@@ -13,10 +13,18 @@ from time import time
 
 logger = logging.getLogger("master-fetch.robots")
 
-# Cache robots.txt parsers per domain: {domain: (RobotFileParser, fetch_time)}
-_robots_cache: dict[str, tuple[RobotFileParser, float]] = {}
+# Cache robots.txt parsers per domain: {domain: (RobotFileParser | None, fetch_time)}
+# A None parser is a cached miss (unreachable or unparseable robots.txt), kept so
+# a domain without robots.txt is not re-fetched on every single URL check.
+_robots_cache: dict[str, tuple[RobotFileParser | None, float]] = {}
+# In-flight fetches per domain, so N concurrent checks on one domain issue one
+# request instead of N. Populated and cleared under _robots_lock.
+_robots_inflight: dict[str, "asyncio.Task[RobotFileParser | None]"] = {}
 _robots_lock: asyncio.Lock | None = None
 _ROBOTS_CACHE_TTL = 3600  # 1 hour
+# Misses expire sooner than hits: an unreachable robots.txt is often transient,
+# so retry within the hour without paying _FETCH_TIMEOUT on every URL.
+_ROBOTS_MISS_TTL = 300  # 5 minutes
 _FETCH_TIMEOUT = 10  # seconds
 
 
@@ -84,37 +92,64 @@ async def _fetch_robots_txt(domain: str) -> str | None:
         return None
 
 
+async def _load_robots_parser(domain: str) -> RobotFileParser | None:
+    """Fetch + parse robots.txt for one domain and record the outcome.
+
+    Runs as a single shared task per domain. Both outcomes are cached — a None
+    parser is a miss, so an unreachable robots.txt is not re-fetched per URL.
+    """
+    try:
+        raw = await _fetch_robots_txt(domain)
+        parser: RobotFileParser | None = None
+        if raw is None:
+            logger.debug(f"robots.txt unreachable for {domain}")
+        else:
+            try:
+                parser = RobotFileParser()
+                parser.parse(raw.splitlines())
+                logger.debug(f"Fetched and parsed robots.txt for {domain}")
+            except Exception as e:
+                parser = None
+                logger.debug(f"Failed to parse robots.txt for {domain}: {e}")
+
+        # Timestamp after the fetch, so a slow fetch does not shorten its own TTL.
+        async with _get_robots_lock():
+            _robots_cache[domain] = (parser, time())
+        return parser
+    finally:
+        async with _get_robots_lock():
+            _robots_inflight.pop(domain, None)
+
+
 async def _get_robots_parser(domain: str, user_agent: str = "*") -> RobotFileParser | None:
     """Fetch and parse robots.txt for a domain. Caches result.
 
     Returns None if robots.txt is unreachable (allow by default).
     Returns RobotFileParser if successfully fetched.
     """
-    now_ts = time()
     lock = _get_robots_lock()
 
     async with lock:
-        # Check cache
+        # Check cache. Misses are cached too, under a shorter TTL.
         if domain in _robots_cache:
             parser, fetched_at = _robots_cache[domain]
-            if now_ts - fetched_at < _ROBOTS_CACHE_TTL:
+            ttl = _ROBOTS_CACHE_TTL if parser is not None else _ROBOTS_MISS_TTL
+            if time() - fetched_at < ttl:
                 return parser
             del _robots_cache[domain]
 
-    raw = await _fetch_robots_txt(domain)
-    if raw is None:
-        logger.debug(f"robots.txt unreachable for {domain}")
-        return None
+        # Join the in-flight fetch for this domain rather than starting another.
+        task = _robots_inflight.get(domain)
+        if task is None:
+            task = asyncio.ensure_future(_load_robots_parser(domain))
+            _robots_inflight[domain] = task
 
+    # shield: one caller being cancelled must not cancel the fetch the others
+    # are waiting on.
     try:
-        parser = RobotFileParser()
-        parser.parse(raw.splitlines())
-        async with lock:
-            _robots_cache[domain] = (parser, now_ts)
-        logger.debug(f"Fetched and parsed robots.txt for {domain}")
-        return parser
+        return await asyncio.shield(task)
     except Exception as e:
-        logger.debug(f"Failed to parse robots.txt for {domain}: {e}")
+        logger.debug(f"robots.txt lookup failed for {domain}: {e}")
         return None
 
 
@@ -143,7 +178,7 @@ async def is_allowed(url: str, user_agent: str = "*") -> bool:
 
 
 async def clear_robots_cache() -> None:
-    """Clear the robots.txt cache."""
+    """Clear the robots.txt cache (both hits and cached misses)."""
     lock = _get_robots_lock()
     async with lock:
         _robots_cache.clear()
