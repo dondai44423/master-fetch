@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Migrated to the MCP Python SDK 2.x** (2026-07-28 spec): the lowlevel
+  `Server` now uses `on_list_tools`/`on_call_tool` constructor handlers,
+  snake_case result fields, and full `CallToolResult` returns. Tool errors
+  are explicitly returned as `is_error=True` results (v2 no longer converts
+  handler exceptions). `mcp` is pinned to `>=2,<3`; the Docker image pins
+  its full dependency resolution via `constraints.txt`.
+
+### Fixed
+
+- **Stealth escalation on transport failure**: an HTTP-tier network error
+  (status 0: TLS fingerprint block, connection reset, timeout) was accepted
+  as success (`0 < 400`) and returned without ever trying the stealthy
+  browser. Status 0 now escalates, except deterministic failures a browser
+  cannot fix either (DNS resolution, connection refused). A stealthy-tier
+  status 0 is likewise no longer silently accepted.
+- **MCP argument binding**: optional tool args omitted by the client (or
+  sent as explicit `null`) now fall back to their declared defaults instead
+  of leaking `None` through the binding layer. Flat arguments and the
+  `options` bag are both accepted for every tool; top-level wins.
+- **`find_similar` BYOK failover**: when the first configured BYOK provider
+  returns no results or is blocked, Hound now tries the remaining configured
+  providers sequentially before falling back to keyless search engines. This
+  matches regular search behavior and prevents an empty `find_similar` response
+  from a single exhausted provider.
+- **Focus heading sections**: A matching markdown heading now retains its full
+  section even when child blocks have no direct query-term overlap. Previously,
+  multiplying a zero BM25 score by the heading boost still yielded zero, so the
+  threshold could return the heading without its relevant content.
+- `hound --reinstall` now lets pip reinstall dependencies on both POSIX and
+  Windows, repairing missing or broken core dependencies and `[all]` extras.
+- **robots.txt caching**: an unreachable robots.txt is now cached as a miss
+  (5-minute TTL) instead of being re-fetched on every URL check, and
+  concurrent checks on the same domain share a single in-flight fetch.
+
 ## [12.4.1] - 2026-07-24
 
 ### Crawl proxy rotation

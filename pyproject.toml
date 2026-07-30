@@ -12,8 +12,10 @@ dependencies = [
     # When browser deps are missing, hound runs in HTTP-only mode
     # (see _scrapling_available + _fallback_http_get in server.py).
     # Core deps:
-    "mcp>=1.27.0",
-    "pydantic>=2.0",
+    # mcp 2.x (2026-07-28 spec): the lowlevel Server API was reworked
+    # (on_* constructor handlers, snake_case fields); 1.x is incompatible.
+    "mcp>=2,<3",
+    "pydantic>=2.12",
     "trafilatura>=2.0.0",
     "aiosqlite>=0.20.0",
     # metasearch backends (vendored ddgs engine layer, MIT) - keyless search:

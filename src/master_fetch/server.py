@@ -146,7 +146,7 @@ if TYPE_CHECKING:
     from master_fetch.fetcher import Response as _HoundResponse
     from master_fetch.browser import StealthyBrowser, DynamicBrowser
     from master_fetch.search import SearchResponseModel
-    from mcp.server.fastmcp import Image
+    from mcp.server.mcpserver import Image
     from mcp.types import ImageContent, TextContent
 
 from master_fetch.cache import get_cached, set_cached, clear_cache, clear_all_cache, DEFAULT_TTL
@@ -369,6 +369,29 @@ def _is_cloudflare_from_response(result: ResponseModel) -> bool:
     generic_signals = ["please verify you are a human", "are you a robot", "checking your browser"]
     all_signals = cf_signals + dd_signals + generic_signals
     return any(signal in content_str for signal in all_signals)
+
+
+def _is_deterministic_net_error(result: ResponseModel) -> bool:
+    """True for transport failures a browser retry cannot fix either:
+    DNS resolution (the host doesn't exist) and refused connections
+    (nothing listening - from this same IP a browser gets refused too).
+    Everything else at status 0 (TLS fingerprint blocks, resets, timeouts)
+    is worth a stealthy attempt."""
+    if result.status != 0:
+        return False
+    err = (result.error or "").lower()
+    if not err and result.content:
+        err = result.content[0].lower()
+    signals = (
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+        "getaddrinfo",
+        "name resolution",
+        "connection refused",
+        "econnrefused",
+    )
+    return any(s in err for s in signals)
 
 
 def _is_js_shell(result: ResponseModel) -> bool:
@@ -1698,7 +1721,7 @@ class MasterFetchServer:
         if "bytes" not in captured:
             raise RuntimeError(f"Failed to capture screenshot for {url}")
 
-        from mcp.server.fastmcp import Image  # lazy: fastmcp is ~1s to import, only needed for screenshots
+        from mcp.server.mcpserver import Image  # lazy: mcpserver is ~1s to import, only needed for screenshots
         from mcp.types import TextContent  # lazy: mcp.types is ~1s; only needed for screenshot output
         image = Image(data=captured["bytes"], format=image_type).to_image_content()
         return [image, TextContent(type="text", text=captured["url"])]
@@ -2653,7 +2676,9 @@ class MasterFetchServer:
             return await self._finalize_result(result, url, extraction_type, css_selector, cache_ttl, offset, max_chars)
 
         # Accept if status is OK and content is real (not a JS shell).
-        if result.status < 400 and not _is_js_shell(result):
+        # NOTE: status 0 = transport-level failure (DNS/TLS/reset/timeout),
+        # NOT success - `0 < 400` must never accept a network error.
+        if 200 <= result.status < 400 and not _is_js_shell(result):
             result.escalation_path = "direct:http"
             return await self._finalize_result(result, url, extraction_type, css_selector, cache_ttl, offset, max_chars)
 
@@ -2662,11 +2687,16 @@ class MasterFetchServer:
         # 2. Status 403 or 503 -> explicit bot block / bot challenge
         # 3. Status 429 -> rate limited; stealthy has a different fingerprint
         # 4. Status 500/502 -> server error; may be intermittent or bot-related
+        # 5. Status 0 (transport failure: TLS fingerprint block, reset,
+        #    timeout) -> the browser's own network stack may succeed where
+        #    raw HTTP was blocked. EXCEPT deterministic failures a browser
+        #    cannot fix either (DNS, refused connection).
         # NOT for 401/407 (auth needed, not bot), 404/410 (page gone, stealthy
         # gets the same 404), 451 (legal block), 400 (bad request).
         should_escalate = (
-            (result.status < 400 and _is_js_shell(result))
+            (result.status < 400 and result.status > 0 and _is_js_shell(result))
             or result.status in (403, 429, 500, 502, 503)
+            or (result.status == 0 and not _is_deterministic_net_error(result))
         )
         if not should_escalate:
             result.duration_ms = elapsed
@@ -2703,7 +2733,7 @@ class MasterFetchServer:
         elapsed = (now() - start_time) * 1000
         result.duration_ms = elapsed
 
-        if result.status < 400 and not _is_js_shell(result):
+        if 200 <= result.status < 400 and not _is_js_shell(result):
             result.escalation_path = "http→stealthy"
             return await self._finalize_result(result, url, extraction_type, css_selector, cache_ttl, offset, max_chars)
 
@@ -2965,6 +2995,59 @@ class MasterFetchServer:
         },
     ]
 
+    def build_mcp_server(self):
+        """Construct the low-level MCP Server (mcp 2.x API).
+
+        Kept separate from serve() so tests can drive the real MCP layer
+        in-process (mcp Client(server)) instead of spawning stdio.
+        """
+        from mcp.server import Server, ServerRequestContext
+        from mcp.types import (
+            CallToolRequestParams,
+            CallToolResult,
+            ListToolsResult,
+            PaginatedRequestParams,
+            TextContent,
+            Tool,
+        )
+
+        # ── list_tools: return hand-crafted minimal definitions ──────
+        async def handle_list_tools(
+            ctx: ServerRequestContext, params: PaginatedRequestParams | None,
+        ) -> ListToolsResult:
+            return ListToolsResult(tools=[Tool(**td) for td in self._TOOL_DEFS])
+
+        # ── call_tool: dispatch to existing methods ─────────────────
+        # v2 contract: handlers return full result types and exceptions do
+        # NOT become is_error results (they become protocol errors, which
+        # most clients raise instead of showing the LLM). Every tool error
+        # the agent should see is caught here and returned as is_error=True.
+        async def handle_call_tool(
+            ctx: ServerRequestContext, params: CallToolRequestParams,
+        ) -> CallToolResult:
+            try:
+                result = await self._dispatch(params.name, params.arguments or {})
+                # _dispatch returns (content_list, structured_dict) or just content_list
+                if isinstance(result, tuple):
+                    content_list, structured = result
+                    return CallToolResult(content=content_list, structured_content=structured)
+                return CallToolResult(content=result)
+            except Exception as e:
+                error_text = json.dumps({"error": redact_api_key(str(e)[:300])})
+                return CallToolResult(
+                    content=[TextContent(type="text", text=error_text)],
+                    is_error=True,
+                )
+
+        return Server(
+            "Hound",
+            version=__version__,
+            instructions=HOUND_INSTRUCTIONS,
+            website_url="https://github.com/dondai44423/master-fetch",
+            on_list_tools=handle_list_tools,
+            on_call_tool=handle_call_tool,
+        )
+
     def serve(self, http: bool = False, host: str = "127.0.0.1", port: int = 8765):
         """Start the MCP server using low-level Server for minimal token overhead.
 
@@ -2974,37 +3057,7 @@ class MasterFetchServer:
         at ``http://host:port/mcp``, which is what Open WebUI (v0.6.31+) and
         other HTTP MCP clients connect to directly, no proxy needed. The legacy
         SSE transport was removed (deprecated in the spec)."""
-        from mcp.server import Server
-        from mcp.types import Tool, TextContent
-
-        server = Server(name="Hound", version=__version__)
-        # Connect-time orientation: clients inject this into the agent context
-        # once on initialize (the MCP `instructions` field).
-        server.instructions = HOUND_INSTRUCTIONS
-        server.website_url = "https://github.com/dondai1234/master-fetch"
-
-        # ── list_tools: return hand-crafted minimal definitions ──────
-        @server.list_tools()
-        async def list_tools():
-            return [Tool(**td) for td in self._TOOL_DEFS]
-
-        # ── call_tool: dispatch to existing methods ─────────────────
-        @server.call_tool(validate_input=False)
-        async def call_tool(name: str, arguments: dict):
-            from mcp.types import CallToolResult
-            try:
-                result = await self._dispatch(name, arguments)
-                # _dispatch returns (content_list, structured_dict) or just content_list
-                if isinstance(result, tuple):
-                    content_list, structured = result
-                    return CallToolResult(content=content_list, structuredContent=structured)
-                return CallToolResult(content=result)
-            except Exception as e:
-                error_text = json.dumps({"error": redact_api_key(str(e)[:300])})
-                return CallToolResult(
-                    content=[TextContent(type="text", text=error_text)],
-                    isError=True,
-                )
+        server = self.build_mcp_server()
 
         if not http:
             import anyio
@@ -3090,6 +3143,22 @@ class MasterFetchServer:
             app = Starlette(routes=[Route("/mcp", endpoint=_StreamableHTTPASGIApp())], lifespan=lifespan)
             uvicorn.run(app, host=host, port=port)
 
+    @staticmethod
+    def _collect(args: dict, options: dict, keys: tuple[str, ...]) -> dict:
+        """Collect kwargs for a tool from promoted top-level args + the
+        `options` bag. Top-level wins; explicit nulls (clients often
+        serialize omitted optional fields as null) are dropped so the
+        method's declared defaults apply instead of None leaking through
+        the binding layer and crashing the handler."""
+        out: dict = {}
+        for k in keys:
+            v = args.get(k)
+            if v is None:
+                v = options.get(k)
+            if v is not None:
+                out[k] = v
+        return out
+
     async def _dispatch(self, name: str, args: dict) -> list | tuple:
         """Route MCP tool calls to internal methods and format responses.
 
@@ -3099,75 +3168,71 @@ class MasterFetchServer:
         """
         from mcp.types import TextContent, ImageContent
 
-        options = args.get("options") or {}
+        if not isinstance(args, dict):
+            raise ValueError("Tool arguments must be a JSON object")
+        options = args.get("options")
+        if not isinstance(options, dict):
+            options = {}
 
         if name == "mcp_smart_fetch":
             url = args.get("url", "")
             urls = args.get("urls")
             if not url and not urls:
                 raise ValueError("Either 'url' or 'urls' must be provided")
-            # Promoted first-class params: top-level takes precedence over the
-            # options bag (backward compat: options still accepted as fallback).
-            css_selector = args.get("css_selector") if args.get("css_selector") is not None else options.get("css_selector")
-            max_content_chars = args.get("max_content_chars") if args.get("max_content_chars") is not None else options.get("max_content_chars")
-            timeout = args.get("timeout") if args.get("timeout") is not None else options.get("timeout")
-            pages = args.get("pages") if args.get("pages") is not None else options.get("pages")
-            password = args.get("password") if args.get("password") is not None else options.get("password")
-            focus = args.get("focus") if args.get("focus") is not None else options.get("focus")
-            actions = args.get("actions") if args.get("actions") is not None else options.get("actions")
-            kw = {k: v for k, v in options.items() if k in (
-                "proxy", "cookies", "extra_headers", "useragent",
-                "wait", "network_idle", "headless", "real_chrome", "respect_robots",
-                "main_content_only", "use_trafilatura", "solve_cloudflare", "block_webrtc", "hide_canvas",
-                "include_media", "include_links",
-            )}
-            result = await self.smart_fetch(
-                url=url, urls=urls,
-                extraction_type=args.get("extraction_type", "markdown"),
-                css_selector=css_selector,
-                max_content_chars=max_content_chars,
-                timeout=timeout if timeout is not None else 30000,
-                pages=pages,
-                password=password,
-                focus=focus,
-                actions=actions,
-                cache_ttl=args.get("cache_ttl", DEFAULT_TTL),
-                force_fetcher=args.get("force_fetcher"),
-                offset=args.get("offset", 0), **kw,
-            )
+            kw = self._collect(args, options, (
+                "css_selector", "max_content_chars", "timeout", "pages",
+                "password", "focus", "actions", "extraction_type",
+                "cache_ttl", "offset", "proxy", "cookies", "extra_headers",
+                "useragent", "wait", "network_idle", "headless", "real_chrome",
+                "respect_robots", "main_content_only", "use_trafilatura",
+                "solve_cloudflare", "block_webrtc", "hide_canvas",
+                "include_media", "include_links", "force_fetcher",
+            ))
+            result = await self.smart_fetch(url=url, urls=urls, **kw)
             return [TextContent(type="text", text=result.model_dump_json())], result.model_dump()
 
         elif name == "mcp_smart_crawl":
-            kw = {k: v for k, v in options.items() if k in (
+            url = args.get("url")
+            if not url:
+                raise ValueError("'url' must be provided")
+            kw = self._collect(args, options, (
+                "discover_only", "focus", "crawl_urls",
                 "max_pages", "max_depth", "path_include", "path_exclude",
                 "max_content_chars_per", "max_total_chars", "concurrency",
                 "cache_ttl", "respect_robots", "force_fetcher", "timeout",
                 "deadline_ms", "sitemap",
-            )}
-            result = await self.smart_crawl(
-                url=args["url"], discover_only=args.get("discover_only", False),
-                focus=args.get("focus"), crawl_urls=args.get("crawl_urls"), **kw,
-            )
+            ))
+            result = await self.smart_crawl(url=url, **kw)
             return [TextContent(type="text", text=result.model_dump_json())], result.model_dump()
 
         elif name == "mcp_screenshot":
-            kw = {k: v for k, v in options.items() if k in (
-                "full_page", "image_type", "quality", "wait", "wait_selector", "network_idle", "timeout",
-            )}
-            result = await self.screenshot(url=args["url"], session_id=args.get("session_id"), **kw)
+            url = args.get("url")
+            if not url:
+                raise ValueError("'url' must be provided")
+            kw = self._collect(args, options, (
+                "session_id", "full_page", "image_type", "quality", "wait",
+                "wait_selector", "network_idle", "timeout",
+            ))
+            result = await self.screenshot(url=url, **kw)
             return result  # already list[ImageContent|TextContent]
 
         elif name == "mcp_smart_search":
-            kw = {k: v for k, v in options.items() if k in (
+            query = args.get("query")
+            if not query:
+                raise ValueError("'query' must be provided")
+            # Optional args that are absent or null fall back to their
+            # declared defaults (mode='auto', max_results=6, ...) - never
+            # pass None through the binding layer.
+            kw = self._collect(args, options, (
                 "max_results", "cache_ttl", "mode", "engines", "url",
-                "site", "exclude_sites", "location", "language", "region", "page",
-                "freshness",
-            )}
-            result = await self.smart_search(query=args["query"], **kw)
+                "site", "exclude_sites", "location", "language", "region",
+                "page", "freshness",
+            ))
+            result = await self.smart_search(query=query, **kw)
             return [TextContent(type="text", text=result.model_dump_json())], result.model_dump()
 
         elif name == "cache_clear":
-            result = await self.cache_clear(all=args.get("all", False))
+            result = await self.cache_clear(all=bool(args.get("all", False)))
             return [TextContent(type="text", text=result.model_dump_json())], result.model_dump()
 
         elif name == "version":
