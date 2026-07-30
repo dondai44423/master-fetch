@@ -61,7 +61,7 @@ Same prompt, three tools. Hound does the whole thing on its own, search + fetch 
 - 🐳 **Docker support**: multi-stage Dockerfile, docker-compose with shm_size 1gb, non-root user, healthcheck. By @imonlinux.
 - 🧪 **673 tests**.
 
-## NOTE!: I am currently working on a hound replacement, Similar to what i did with bladebro for goshawk, I will keep updating hound in the mean time, but Once i am finsished with my hound replacement project, i recommend you all switch, its going to be much better from the start, I learned a lot while making Hound, means i will create a lot better brand new tool with a different design (Still 100% free, dont worry about that)
+## NOTE!: I am currently working on DonSeTch (hound replacement(, Similar to what i did with bladebro for goshawk, I will keep updating hound in the mean time, but Once i am finished with my hound replacement project, i recommend you all switch, its going to be much better from the start, I learned a lot while making Hound, means i will create a lot better brand new tool with a different design, It is being built in Rust, and i am hand rolling everything, just created a first tier fetching tool (similar to standard curl http hound uses) but far more stealthy, it got Reddit content with no headless browser, and is the same speed as HTTP, and sometimes faster. WATCH OUT, the whole mcp server will be released soon.
 
 
 ---
