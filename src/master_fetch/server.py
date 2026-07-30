@@ -383,6 +383,23 @@ def _is_cloudflare_from_response(result: ResponseModel) -> bool:
     return any(signal in content_str for signal in all_signals)
 
 
+_DETERMINISTIC_NET_SIGNALS = (
+    "name or service not known",
+    "nodename nor servname",
+    "temporary failure in name resolution",
+    "getaddrinfo",
+    "name resolution",
+    "connection refused",
+    "econnrefused",
+)
+
+
+def _is_deterministic_net_msg(msg: str) -> bool:
+    """True if an error message is a transport failure no retry and no
+    browser can fix (DNS resolution, refused connection)."""
+    return any(s in msg.lower() for s in _DETERMINISTIC_NET_SIGNALS)
+
+
 def _is_deterministic_net_error(result: ResponseModel) -> bool:
     """True for transport failures a browser retry cannot fix either:
     DNS resolution (the host doesn't exist) and refused connections
@@ -394,16 +411,7 @@ def _is_deterministic_net_error(result: ResponseModel) -> bool:
     err = (result.error or "").lower()
     if not err and result.content:
         err = result.content[0].lower()
-    signals = (
-        "name or service not known",
-        "nodename nor servname",
-        "temporary failure in name resolution",
-        "getaddrinfo",
-        "name resolution",
-        "connection refused",
-        "econnrefused",
-    )
-    return any(s in err for s in signals)
+    return any(s in err for s in _DETERMINISTIC_NET_SIGNALS)
 
 
 def _is_js_shell(result: ResponseModel) -> bool:

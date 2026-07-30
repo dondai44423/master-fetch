@@ -150,3 +150,36 @@ async def test_stealthy_exception_becomes_failure_envelope():
         )
     assert "all_failed" in result.escalation_path
     assert result.content[0].startswith("[All fetch tiers failed")
+
+
+@pytest.mark.asyncio
+async def test_http_retry_bails_early_on_dns_error():
+    """DNS failures must not burn 4 attempts with backoff sleeps."""
+    srv = MasterFetchServer()
+    calls = []
+
+    async def fake_get(url, **kwargs):
+        calls.append(url)
+        raise OSError("[Errno -2] Name or service not known")
+
+    with patch.object(srv, "get", side_effect=fake_get):
+        result = await srv._http_with_retry("https://nope.invalid/", retries=0)
+    assert len(calls) == 1
+    assert result.status == 0
+    assert result.retry_count == 1
+
+
+@pytest.mark.asyncio
+async def test_http_retry_passes_retries_zero_to_inner_get():
+    """The outer loop is the retry policy; inner get must not also retry."""
+    srv = MasterFetchServer()
+    seen = {}
+
+    async def fake_get(url, **kwargs):
+        seen.update(kwargs)
+        raise OSError("Connection reset by peer")
+
+    with patch.object(srv, "get", side_effect=fake_get), \
+         patch("master_fetch.server.asyncio_sleep", new=AsyncMock()):
+        await srv._http_with_retry("https://example.com/")
+    assert seen.get("retries") == 0
