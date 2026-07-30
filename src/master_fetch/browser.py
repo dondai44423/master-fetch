@@ -395,8 +395,12 @@ def _detect_chrome_channel() -> str:
                 logger.info("System Chrome detected: %s", path)
                 return "chrome"
     else:
-        # POSIX: check if google-chrome or chromium is in PATH
-        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        # POSIX: only REAL Google Chrome qualifies for channel='chrome'.
+        # patchright resolves channel='chrome' to /opt/google/chrome/chrome
+        # only - a system Chromium (chromium/chromium-browser in PATH) is
+        # NOT Chrome, and selecting 'chrome' on a chromium-only machine
+        # broke the entire stealthy tier at launch.
+        for name in ("google-chrome", "google-chrome-stable"):
             if shutil.which(name):
                 _chrome_channel_cache = "chrome"
                 logger.info("System Chrome detected: %s", name)
@@ -1001,9 +1005,26 @@ class BrowserSession:
                 # Use persistent context (temp dir)
                 self._user_data_dir = tempfile.mkdtemp(prefix="hound_browser_")
                 persistent_opts = {**browser_options, **context_options, "user_data_dir": self._user_data_dir}
-                self._context = await self._playwright.chromium.launch_persistent_context(
-                    **persistent_opts
-                )
+                try:
+                    self._context = await self._playwright.chromium.launch_persistent_context(
+                        **persistent_opts
+                    )
+                except Exception:
+                    # channel='chrome' resolves to real Google Chrome only.
+                    # On machines without it (chromium-only Linux, or a
+                    # broken Chrome install) the launch fails - fall back
+                    # to patchright's bundled Chromium instead of dying.
+                    if persistent_opts.get("channel") == "chrome":
+                        logger.warning(
+                            "System Chrome launch failed; "
+                            "falling back to bundled Chromium")
+                        persistent_opts["channel"] = "chromium"
+                        browser_options["channel"] = "chromium"
+                        self._context = await self._playwright.chromium.launch_persistent_context(
+                            **persistent_opts
+                        )
+                    else:
+                        raise
 
             # Initialize context
             if self._cookies:

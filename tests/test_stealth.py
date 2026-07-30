@@ -185,3 +185,52 @@ class TestInitScript:
         script = _build_stealth_init_script(_FINGERPRINT_PROFILES[0], full=True)
         assert script.count("{") == script.count("}")
         assert script.count("(") == script.count(")")
+
+
+class TestChromeChannelDetection:
+
+    def test_chromium_only_machine_does_not_select_chrome_channel(self, monkeypatch):
+        import master_fetch.browser as b
+        monkeypatch.setattr(b, "_chrome_channel_cache", None)
+        monkeypatch.setattr("shutil.which",
+                            lambda n: "/usr/bin/chromium" if n == "chromium" else None)
+        assert b._detect_chrome_channel() == "chromium"
+
+    def test_real_google_chrome_selects_chrome_channel(self, monkeypatch):
+        import master_fetch.browser as b
+        monkeypatch.setattr(b, "_chrome_channel_cache", None)
+        monkeypatch.setattr("shutil.which",
+                            lambda n: "/usr/bin/google-chrome" if n == "google-chrome" else None)
+        assert b._detect_chrome_channel() == "chrome"
+
+    @pytest.mark.asyncio
+    async def test_failed_chrome_launch_falls_back_to_bundled(self, monkeypatch):
+        """A broken system Chrome must not kill the stealthy tier."""
+        import master_fetch.browser as b
+        monkeypatch.setattr(b, "_chrome_channel_cache", "chrome")
+
+        calls = []
+
+        class FakeChromium:
+            async def launch_persistent_context(self, **opts):
+                calls.append(opts.get("channel"))
+                if opts.get("channel") == "chrome":
+                    raise RuntimeError("Executable doesn't exist at /opt/google/chrome/chrome")
+                return object()
+
+        class FakePlaywright:
+            chromium = FakeChromium()
+
+        class FakePlaywrightCtx:
+            async def start(self):
+                return FakePlaywright()
+
+        from patchright import async_api
+        monkeypatch.setattr(async_api, "async_playwright", lambda: FakePlaywrightCtx())
+
+        session = b.StealthyBrowser()
+        monkeypatch.setattr(b, "_get_chrome_ua", lambda: None)
+        await session.start()
+        assert calls == ["chrome", "chromium"]
+        assert session._is_alive
+        await session.close()
