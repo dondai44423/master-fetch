@@ -218,7 +218,7 @@ def _detect_cloudflare(page_content: str) -> Optional[str]:
     return None
 
 
-async def _solve_cloudflare(page: Any) -> None:
+async def _solve_cloudflare(page: Any, _depth: int = 0) -> None:
     """Solve Cloudflare Turnstile/Interstitial challenge on a Playwright page.
 
     Ported from scrapling's StealthySessionMixin._cloudflare_solver.
@@ -230,7 +230,8 @@ async def _solve_cloudflare(page: Any) -> None:
     3. For non-interactive: waits for the "Just a moment" page to clear
     4. For interactive/embedded: clicks the Turnstile checkbox at the
        right coordinates (calculated from the iframe bounding box)
-    5. Waits for the challenge to resolve, retries if needed
+    5. Waits for the challenge to resolve, retries if needed (max 3
+       attempts - an unsolvable challenge must not recurse forever)
     """
     # Wait for network to settle
     try:
@@ -355,9 +356,12 @@ async def _solve_cloudflare(page: Any) -> None:
         logger.info("Cloudflare challenge solved")
         return
 
-    # Not solved: retry
+    # Not solved: retry (bounded - an unsolvable challenge gives up)
+    if _depth >= 2:
+        logger.info("Cloudflare challenge unsolved after 3 attempts, giving up")
+        return
     logger.info("Cloudflare challenge still present, retrying...")
-    await _solve_cloudflare(page)
+    await _solve_cloudflare(page, _depth + 1)
 
 
 # ─── Channel detection: prefer system Chrome over bundled Chromium ───────────────
@@ -490,6 +494,7 @@ def _get_chrome_ua() -> Optional[str]:
 
 _FINGERPRINT_PROFILES: List[Dict[str, Any]] = [
     {
+        "ua_os": "windows",
         "platform": "Win32",
         "languages": ["en-US", "en"],
         "hardware_concurrency": 8,
@@ -505,6 +510,7 @@ _FINGERPRINT_PROFILES: List[Dict[str, Any]] = [
         ],
     },
     {
+        "ua_os": "windows",
         "platform": "Win32",
         "languages": ["en-US", "en"],
         "hardware_concurrency": 12,
@@ -520,6 +526,7 @@ _FINGERPRINT_PROFILES: List[Dict[str, Any]] = [
         ],
     },
     {
+        "ua_os": "windows",
         "platform": "Win32",
         "languages": ["en-US", "en"],
         "hardware_concurrency": 8,
@@ -535,6 +542,7 @@ _FINGERPRINT_PROFILES: List[Dict[str, Any]] = [
         ],
     },
     {
+        "ua_os": "mac",
         "platform": "MacIntel",
         "languages": ["en-US", "en"],
         "hardware_concurrency": 8,
@@ -549,11 +557,54 @@ _FINGERPRINT_PROFILES: List[Dict[str, Any]] = [
             {"name": "WebKit built-in PDF", "filename": "internal-pdf-viewer", "description": "Portable Document Format"},
         ],
     },
+    {
+        "ua_os": "linux",
+        "platform": "Linux x86_64",
+        "languages": ["en-US", "en"],
+        "hardware_concurrency": 8,
+        "device_memory": 8,
+        "webgl_vendor": "Google Inc. (Intel)",
+        "webgl_renderer": "ANGLE (Intel, Mesa Intel(R) UHD Graphics (CML GT2), OpenGL 4.6)",
+        "plugins": [
+            {"name": "PDF Viewer", "filename": "internal-pdf-viewer", "description": "Portable Document Format"},
+            {"name": "Chrome PDF Viewer", "filename": "internal-pdf-viewer", "description": "Portable Document Format"},
+            {"name": "Chromium PDF Viewer", "filename": "internal-pdf-viewer", "description": "Portable Document Format"},
+            {"name": "Microsoft Edge PDF Viewer", "filename": "internal-pdf-viewer", "description": "Portable Document Format"},
+            {"name": "WebKit built-in PDF", "filename": "internal-pdf-viewer", "description": "Portable Document Format"},
+        ],
+    },
 ]
 
 
-def _generate_fingerprint_profile() -> Dict[str, Any]:
+def _os_from_ua(ua: Optional[str]) -> Optional[str]:
+    """Map a User-Agent string to a profile OS key."""
+    if not ua:
+        return None
+    ua_l = ua.lower()
+    if "windows nt" in ua_l:
+        return "windows"
+    if "macintosh" in ua_l or "mac os x" in ua_l:
+        return "mac"
+    if "x11" in ua_l or "linux" in ua_l:
+        return "linux"
+    return None
+
+
+def _host_os_key() -> str:
+    """The host's OS as a profile key (fallback when no UA override)."""
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "mac"
+    return "linux"
+
+
+def _generate_fingerprint_profile(preferred_os: Optional[str] = None) -> Dict[str, Any]:
     """Pick a random coherent fingerprint profile.
+
+    When preferred_os is given (parsed from the UA that will be sent),
+    only profiles for that OS are considered - a Windows UA with a
+    MacIntel navigator.platform is an instant WAF contradiction.
 
     Returns a dict with platform, languages, hardware_concurrency,
     device_memory, webgl_vendor, webgl_renderer, plugins. All values
@@ -561,7 +612,12 @@ def _generate_fingerprint_profile() -> Dict[str, Any]:
     WebGL renderer).
     """
     import random
-    return random.choice(_FINGERPRINT_PROFILES).copy()
+    pool = _FINGERPRINT_PROFILES
+    if preferred_os:
+        matches = [p for p in pool if p.get("ua_os") == preferred_os]
+        if matches:
+            pool = matches
+    return random.choice(pool).copy()
 
 
 def _build_stealth_init_script(profile: Dict[str, Any], full: bool = True) -> str:
@@ -992,6 +1048,15 @@ class BrowserSession:
                 except Exception:
                     pass
 
+        # Pick the fingerprint profile coherently with the UA being sent:
+        # a Windows UA with a MacIntel navigator.platform is an instant
+        # WAF contradiction. Chosen BEFORE launch so the init script
+        # (built post-launch) uses the same profile.
+        if self._is_stealthy:
+            self._fingerprint_profile = _generate_fingerprint_profile(
+                _os_from_ua(context_options.get("user_agent")) or _host_os_key()
+            )
+
         # Merge additional args (highest priority)
         context_options.update(self._additional_args)
 
@@ -1036,7 +1101,9 @@ class BrowserSession:
             # which uses Routes and breaks DNS resolution with patchright).
             self._init_script: Optional[str] = None
             if self._is_stealthy:
-                self._fingerprint_profile = _generate_fingerprint_profile()
+                # Profile chosen pre-launch, coherent with the sent UA.
+                if self._fingerprint_profile is None:
+                    self._fingerprint_profile = _generate_fingerprint_profile(_host_os_key())
                 # Full patches only for bundled Chromium; system Chrome already
                 # has correct WebGL, plugins, platform, window.chrome.
                 is_chrome_channel = browser_options["channel"] == "chrome"

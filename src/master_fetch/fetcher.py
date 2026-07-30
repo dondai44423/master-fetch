@@ -52,8 +52,9 @@ class ElementWrapper:
             return []
 
     def text_content(self) -> str:
-        """Get all text content from this element."""
-        return self._root.text or ""
+        """Get all text content from this element (full subtree,
+        matching lxml's text_content() semantics)."""
+        return self._root.text_content() if hasattr(self._root, "text_content") else (self._root.text or "")
 
 
 class Response:
@@ -459,7 +460,10 @@ class HTTPSession:
                 resp = await asyncio.to_thread(_do_get)
 
                 # Parse encoding from content-type
-                resp_headers = dict(resp.headers) if hasattr(resp, "headers") else {}
+                # Normalize header names to lowercase: primp/servers vary in
+                # casing, and downstream detection (JSON/PDF/image) does
+                # exact 'content-type' lookups.
+                resp_headers = {str(k).lower(): v for k, v in (dict(resp.headers) if hasattr(resp, "headers") else {}).items()}
                 ct = ""
                 for k, v in resp_headers.items():
                     if k.lower() == "content-type":

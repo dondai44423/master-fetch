@@ -59,8 +59,8 @@ class TestSessionProxy:
 
 class TestFingerprintProfiles:
 
-    def test_has_four_profiles(self):
-        assert len(_FINGERPRINT_PROFILES) == 4
+    def test_has_five_profiles(self):
+        assert len(_FINGERPRINT_PROFILES) == 5
 
     def test_all_profiles_have_required_fields(self):
         required = {"platform", "languages", "hardware_concurrency",
@@ -234,3 +234,26 @@ class TestChromeChannelDetection:
         assert calls == ["chrome", "chromium"]
         assert session._is_alive
         await session.close()
+
+
+class TestFingerprintCoherence:
+
+    def test_linux_profile_exists(self):
+        linux = [p for p in _FINGERPRINT_PROFILES if p["ua_os"] == "linux"]
+        assert linux and linux[0]["platform"] == "Linux x86_64"
+
+    def test_profile_matches_ua_os(self):
+        from master_fetch.browser import _generate_fingerprint_profile, _os_from_ua
+        ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+        for _ in range(20):
+            p = _generate_fingerprint_profile(_os_from_ua(ua))
+            assert p["ua_os"] == "linux"
+        win_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+        for _ in range(20):
+            p = _generate_fingerprint_profile(_os_from_ua(win_ua))
+            assert p["ua_os"] == "windows"
+
+    def test_unknown_os_falls_back_to_any(self):
+        from master_fetch.browser import _generate_fingerprint_profile
+        p = _generate_fingerprint_profile(None)
+        assert "platform" in p

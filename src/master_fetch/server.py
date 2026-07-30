@@ -1254,21 +1254,27 @@ class MasterFetchServer:
             # Create outside the sessions lock (expensive — browser launch) but
             # inside the creation lock (no concurrent 2nd launch).
             sid = await self.open_session(session_type=session_type, headless=True)
+            orphan = None
             async with self._sessions_lock:
                 existing_id = getattr(self, attr)
                 if existing_id and existing_id in self._sessions and self._sessions[existing_id].session._is_alive:
-                    try:
-                        await self.close_session(sid.session_id)
-                    except Exception:
-                        pass  # Best effort cleanup
-                    setattr(self, ts_attr, now())
-                    self._ensure_idle_monitor()
-                    return existing_id
-                setattr(self, attr, sid.session_id)
+                    # Another creator won: reuse its session. Pop the orphan
+                    # inside the lock but CLOSE it outside - close_session
+                    # re-acquires _sessions_lock and would deadlock here.
+                    orphan = self._sessions.pop(sid.session_id, None)
+                    result_id = existing_id
+                else:
+                    setattr(self, attr, sid.session_id)
+                    result_id = sid.session_id
                 setattr(self, ts_attr, now())
+        if orphan is not None:
+            try:
+                await orphan.session.close()
+            except Exception:
+                pass  # Best effort cleanup
 
         self._ensure_idle_monitor()
-        return sid.session_id
+        return result_id
 
     async def _prewarm_stealthy(self) -> None:
         """Warm the single stealthy browser at startup (background, best-effort).
@@ -2311,7 +2317,7 @@ class MasterFetchServer:
                             page, extraction_type, css_selector, main_content_only, use_tf, "stealthy", elapsed,
                         )
                     ))
-        successful = sum(1 for r in results if r.status < 400 and not r.error)
+        successful = sum(1 for r in results if 0 < r.status < 400 and not r.error)
         return BulkResponseModel(results=results, total=len(results), successful=successful)
 
     # ─── SMART FETCH (The One Tool To Rule Them All) ────────────────
