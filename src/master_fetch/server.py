@@ -199,7 +199,19 @@ IDLE_CHECK_INTERVAL = 60  # How often to check for idle sessions (seconds)
 # connect by clients that support it. This is the connect-time mastery doc:
 # the #1 workflow, the gotchas, and when to use each tool. Kept tight (~300
 # tokens) since it is paid once, not per-turn-per-tool.
-HOUND_INSTRUCTIONS = ""
+HOUND_INSTRUCTIONS = """Hound: fetch · crawl · search the web. $0, no keys.
+
+Core workflow: mcp_smart_search (URLs + ranking, NOT content) -> mcp_smart_fetch the 1-2 best results with focus='<your question>'. focus= BM25-filters the page to relevant blocks - on a long page it saves 90% of the context. Never fetch every search result.
+
+Tools:
+- mcp_smart_fetch: any URL or PDF. Auto anti-bot (HTTP -> stealthy browser). focus='question' for targeted extraction; pages='1-5' for PDF sections (use table_of_contents ranges); urls=[...] for parallel bulk; actions=[{click/fill/scroll/wait}] to interact before extraction; is_truncated + offset/next_offset to paginate.
+- mcp_smart_search: keyless, 8+ backends merged + neural rerank. mode='find_similar' with url= for lookalike pages. BYOK keys (hound keys add) become primary with automatic fallback to keyless.
+- mcp_smart_crawl: same-domain multi-page walk. sitemap=true maps a whole site in one fetch, then crawl_urls=[...] fetches only the pages you need. focus= filters each page.
+- mcp_screenshot: PNG/JPEG of a URL (multimodal agents only).
+
+Signals: check content_ok before trusting content. page_type 'auth_wall'/'paywall' = switch sources, don't retry. Follow next_action - it names the optimal next call. Cloudflare Turnstile / DataDome / Akamai = unbypassable; switch sources instead of retrying.
+
+Anti-patterns: searching for something you already have a URL for (fetch it); one search per sub-fact (one broad search + targeted fetches); re-fetching with a different focus (focus is post-cache, free); force_fetcher pinning unless debugging."""
 
 class ResponseModel(BaseModel):
     """Request's response information structure."""
@@ -2316,7 +2328,14 @@ class MasterFetchServer:
         max_retries = 3
         base_delay = 1.0
         last_error = None
+        attempts = 0
+        # self.get retries internally (default 3x); this outer loop IS the
+        # retry policy (backoff + deterministic-error bail-out), so disable
+        # the inner one. Nested, they made 4 x 4 = 16 identical requests
+        # against a blocking site before escalation ever ran.
+        kwargs.setdefault("retries", 0)
         for attempt in range(max_retries + 1):
+            attempts = attempt + 1
             try:
                 return await self.get(url, **kwargs)
             except (SecurityError, ValueError):
@@ -2324,6 +2343,10 @@ class MasterFetchServer:
                 raise
             except Exception as e:
                 last_error = e
+                # DNS failure / connection refused: identical retries
+                # cannot help. Bail to the escalation path immediately.
+                if _is_deterministic_net_msg(str(e)):
+                    break
                 if attempt < max_retries:
                     delay = base_delay * (2 ** attempt)
                     logger.warning(
@@ -2352,7 +2375,7 @@ class MasterFetchServer:
             extracted_type=kwargs.get("extraction_type", "markdown"),
             session_id="", duration_ms=0,
             error=redact_api_key(str(last_error)[:200]),
-            retry_count=max_retries + 1,
+            retry_count=attempts,
         )
 
     @_smart_fetch_request_context
@@ -3257,7 +3280,7 @@ def _help_epilog() -> str:
         f"  {ui.cyan('hound --doctor')}     {ui.dim('health check + fix advice')}",
         f"  {ui.cyan('hound --rollback')}   {ui.dim('undo the last update')}",
         "",
-        ui.dim("docs:") + "  " + ui.cyan("https://github.com/dondai1234/master-fetch"),
+        ui.dim("docs:") + "  " + ui.cyan("https://github.com/dondai44423/master-fetch"),
     ])
 
 

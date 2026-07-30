@@ -7,8 +7,8 @@
   "keywords": ["pi-package", "mcp", "web", "search", "fetch", "crawl", "ai-agent", "scraping"],
   "license": "MIT",
   "author": "dondai1234",
-  "repository": { "type": "git", "url": "https://github.com/dondai1234/master-fetch" },
-  "homepage": "https://github.com/dondai1234/master-fetch",
+  "repository": { "type": "git", "url": "https://github.com/dondai44423/master-fetch" },
+  "homepage": "https://github.com/dondai44423/master-fetch",
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"

@@ -36,7 +36,7 @@ def _get_robots_lock() -> asyncio.Lock:
     return _robots_lock
 
 DEFAULT_USER_AGENT = (
-    "Hound/2.7 (web research for AI agents; https://github.com/dondai1234/master-fetch)"
+    "Hound/2.7 (web research for AI agents; https://github.com/dondai44423/master-fetch)"
 )
 
 

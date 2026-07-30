@@ -65,9 +65,9 @@ all = [
 ]
 
 [project.urls]
-Repository = "https://github.com/dondai1234/master-fetch"
-Issues = "https://github.com/dondai1234/master-fetch/issues"
-Changelog = "https://github.com/dondai1234/master-fetch/blob/master/CHANGELOG.md"
+Repository = "https://github.com/dondai44423/master-fetch"
+Issues = "https://github.com/dondai44423/master-fetch/issues"
+Changelog = "https://github.com/dondai44423/master-fetch/blob/master/CHANGELOG.md"
 
 [project.scripts]
 hound = "master_fetch.cli:main"
