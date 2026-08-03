@@ -74,7 +74,7 @@ class Response:
 
     __slots__ = (
         "_status", "_url", "_headers", "_body", "_encoding",
-        "_reason", "_cookies", "_root", "_content_cached",
+        "_reason", "_cookies", "_root", "_content_cached", "_captured",
     )
 
     def __init__(
@@ -86,6 +86,7 @@ class Response:
         encoding: str = "utf-8",
         reason: str = "",
         cookies: Optional[Dict[str, str]] = None,
+        captured: Optional[List[Dict[str, Any]]] = None,
     ):
         self._url = url
         self._body = body if isinstance(body, bytes) else (body or b"")
@@ -96,6 +97,9 @@ class Response:
         self._cookies = cookies or {}
         self._root: Any = None  # lazy lxml tree
         self._content_cached: Optional[str] = None
+        # XHR/fetch bodies grabbed during a browser fetch (capture_xhr).
+        # Empty for the HTTP tier, which sees only the document itself.
+        self._captured: List[Dict[str, Any]] = captured or []
 
     # ── Properties matching scrapling's interface ──────────────────
 
@@ -126,6 +130,11 @@ class Response:
     @property
     def cookies(self) -> Dict[str, str]:
         return self._cookies
+
+    @property
+    def captured(self) -> List[Dict[str, Any]]:
+        """XHR/fetch fragments captured during a browser fetch (may be empty)."""
+        return self._captured
 
     @property
     def content(self) -> str:
@@ -222,6 +231,7 @@ async def response_from_browser_page(
     page: Any,
     first_response: Any,
     final_response: Optional[Any],
+    captured: Optional[List[Dict[str, Any]]] = None,
 ) -> Response:
     """Build a Response from a patchright/playwright page + response objects.
 
@@ -251,6 +261,7 @@ async def response_from_browser_page(
             status=0,
             headers={},
             encoding="utf-8",
+            captured=captured,
         )
 
     # Extract headers
@@ -282,6 +293,7 @@ async def response_from_browser_page(
         headers=headers,
         encoding=encoding,
         cookies=cookies,
+        captured=captured,
     )
 
 

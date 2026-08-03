@@ -1,5 +1,36 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **XHR capture for AJAX-shell pages**: pages that render a complete-looking
+  document and then fill their data panels over XHR used to come back as
+  `content_ok=True` with none of the data in them — the agent got a confident
+  empty answer. `meteologix.com` was the reference case: 260KB of HTML, 5.6KB
+  of extracted help text, zero temperatures, while the forecast arrived on
+  `/ajax_pub/weather*` after render.
+  - `capture_xhr` (+ `capture_pattern`) collects the page's XHR/fetch bodies
+    into a new `network` field: `{fragments:[{url, status, content_type,
+    size_bytes, text, is_primary, text_truncated}], primary_url,
+    captured_count}`. Fragments are ranked, and the one carrying the page's
+    data is flagged `is_primary`.
+  - Captured data stays out of `content` by default so extraction remains
+    predictable; `fold_captured=true` merges the primary fragment in instead.
+  - Auto-detection: when a page shows unfilled panels *and* the text it gave
+    up carries essentially no figures, smart_fetch re-runs it through the
+    browser with capture on, marks the result `content_ok=false`, and points
+    `next_action` at the fragment holding the data. Both conditions are
+    required — deferred panels alone fire on ordinary pages (GitHub shows ~50
+    of them with its content fully present).
+  - Capture is bounded on every axis (per-fragment bytes, total bytes,
+    fragment count, text length) and filters out analytics, ad, consent-manager
+    (Sourcepoint-style first-party CNAMEs included), bot-challenge and static
+    asset traffic, so only plausible data endpoints are kept.
+  - Data embedded in inline `<script>` literals (chart series, bootstrapped
+    state) is recovered too, and ranked below rendered panels carrying the same
+    numbers.
+
 ## [13.0.1] - 2026-08-03
 
 ### Fixed
