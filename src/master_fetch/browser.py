@@ -1377,6 +1377,11 @@ class BrowserSession:
                             await result
                     except Exception as e:
                         logger.warning(f"page_action callback error: {e}")
+                    # Interactions (click/scroll/tab-switch) commonly kick off
+                    # XHRs. When capturing, settle for those to land before the
+                    # page is torn down, or the fragments they carry are lost.
+                    if capture_xhr:
+                        await self._wait_for_stability(page, True)
 
                 # Wait for selector
                 if actual_wait_selector:

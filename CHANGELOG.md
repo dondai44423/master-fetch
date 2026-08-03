@@ -30,6 +30,23 @@
   - Data embedded in inline `<script>` literals (chart series, bootstrapped
     state) is recovered too, and ranked below rendered panels carrying the same
     numbers.
+  - **Interaction-driven capture**: `capture_xhr` composes with `actions`, so
+    XHRs fired by a click / scroll / tab-switch are captured — data that only
+    loads on interaction. The capture waits for post-interaction requests to
+    settle before snapshotting.
+
+### Changed
+
+- **`actions` now render with resources enabled**: interactions run on a page
+  with stylesheets/images intact instead of the resource-blocked render used
+  for plain fetches. Scroll thresholds and element visibility depend on real
+  layout — with stylesheets blocked, infinite-scroll loaders never fired past
+  page 1. Slower but correct; the non-interactive path still blocks resources.
+- **`{scroll: N}` jumps to the current page bottom each step** instead of a
+  fixed viewport delta. A fixed delta stops re-reaching the bottom once
+  infinite scroll extends the page, so page 2+ never loaded; `scrollTo(
+  scrollHeight)` re-triggers the loader every step and still reveals
+  lazy-loaded content progressively.
 
 ## [13.0.1] - 2026-08-03
 

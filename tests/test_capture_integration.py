@@ -251,3 +251,79 @@ class TestSmartFetchPlumbing:
         with pytest.raises(ValueError, match="invalid capture_pattern"):
             await session.fetch("https://weather.test/city",
                                 capture_xhr=True, capture_pattern="[unclosed")
+
+
+class TestActionsCaptureComposition:
+    """capture_xhr must compose with actions so XHRs fired by a click/scroll/
+    tab-switch are captured — data that only loads on interaction."""
+
+    @pytest.mark.asyncio
+    async def test_actions_and_capture_are_forwarded_together(self):
+        from master_fetch.server import MasterFetchServer
+
+        server = MasterFetchServer()
+        server._force_fetch = AsyncMock(return_value=_model())
+        await server.smart_fetch(
+            "https://shop.test/list", actions=[{"scroll": 3}], capture_xhr=True,
+        )
+        _, kwargs = server._force_fetch.call_args
+        assert kwargs["page_action"] is not None
+        assert kwargs["capture_xhr"] is True
+
+    @pytest.mark.asyncio
+    async def test_actions_without_capture_do_not_capture(self):
+        from master_fetch.server import MasterFetchServer
+
+        server = MasterFetchServer()
+        server._force_fetch = AsyncMock(return_value=_model())
+        await server.smart_fetch("https://shop.test/list", actions=[{"click": ".more"}])
+        _, kwargs = server._force_fetch.call_args
+        assert kwargs["page_action"] is not None
+        assert kwargs["capture_xhr"] is False
+
+    @pytest.mark.asyncio
+    async def test_interactions_keep_stylesheets_for_layout(self):
+        # scroll thresholds and element visibility need real layout, so the
+        # interactive path must not block stylesheets.
+        from master_fetch.server import MasterFetchServer
+
+        server = MasterFetchServer()
+        server._ensure_auto_session = AsyncMock(return_value="sid")
+        server.stealthy_fetch = AsyncMock(return_value=_model())
+        server._finalize_result = AsyncMock(side_effect=lambda r, *a, **k: r)
+        await server.smart_fetch(
+            "https://shop.test/list", actions=[{"scroll": 3}],
+            capture_xhr=True, cache_ttl=0,
+        )
+        _, kwargs = server.stealthy_fetch.call_args
+        assert kwargs["disable_resources"] is False
+
+    @pytest.mark.asyncio
+    async def test_non_interactive_capture_still_blocks_resources(self):
+        from master_fetch.server import MasterFetchServer
+
+        server = MasterFetchServer()
+        server._ensure_auto_session = AsyncMock(return_value="sid")
+        server.stealthy_fetch = AsyncMock(return_value=_model())
+        server._finalize_result = AsyncMock(side_effect=lambda r, *a, **k: r)
+        await server.smart_fetch("https://shop.test/data", capture_xhr=True, cache_ttl=0)
+        _, kwargs = server.stealthy_fetch.call_args
+        assert kwargs["disable_resources"] is True
+
+
+class TestScrollAction:
+    @pytest.mark.asyncio
+    async def test_scroll_jumps_to_the_current_bottom_each_step(self):
+        # A fixed viewport delta stops re-reaching the bottom once infinite
+        # scroll grows the page; scrollTo(scrollHeight) re-triggers every step.
+        from master_fetch.actions import build_page_action
+
+        page_action = build_page_action([{"scroll": 3}])
+        evaluated = []
+        page = MagicMock()
+        page.evaluate = AsyncMock(side_effect=lambda expr: evaluated.append(expr))
+        page.wait_for_timeout = AsyncMock()
+
+        await page_action(page)
+        assert len(evaluated) == 3
+        assert all("scrollHeight" in expr for expr in evaluated)

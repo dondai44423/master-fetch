@@ -2539,10 +2539,10 @@ class MasterFetchServer:
         pages: Annotated[Optional[str], Field(description="PDF only: page spec like '1-5' or '1,3,5-7' to extract a subset of pages (saves tokens/time on big PDFs). None = all pages.")] = None,
         password: Annotated[Optional[str], Field(description="PDF only: password for an encrypted PDF.")] = None,
         focus: Annotated[Optional[str], Field(description="Query-focused extraction: pass a query and only the BM25-relevant blocks (paragraphs/headings/tables) are returned, saving context on long pages. Works post-cache, so it never triggers a re-fetch. Re-pass the same focus when paginating with offset. Empty = full page.")] = None,
-        actions: Annotated[Optional[List[Dict[str, Any]]], Field(description="Page interactions run on the stealthy browser AFTER load, BEFORE extraction: [{click:'button.load-more'}, {fill:{selector:'#q', text:'x'}}, {press:'Enter'}, {wait:500}, {scroll:3}, {wait_selector:'.item'}]. Forces the stealthy tier; bypasses cache. Reaches content behind a click/form/infinite scroll.")] = None,
+        actions: Annotated[Optional[List[Dict[str, Any]]], Field(description="Page interactions run on the stealthy browser AFTER load, BEFORE extraction: [{click:'button.load-more'}, {fill:{selector:'#q', text:'x'}}, {press:'Enter'}, {wait:500}, {scroll:3}, {wait_selector:'.item'}]. Forces the stealthy tier; bypasses cache. Reaches content behind a click/form/infinite scroll. Combine with capture_xhr=true to grab the XHR responses those interactions fire (data that only loads on click/scroll/tab-switch) — the capture waits for post-interaction requests to settle.")] = None,
         include_media: Annotated[bool, Field(description="If true, populate the response .media field with up to 20 image URLs found on the page (for multimodal agents). Default false (keeps responses lean).")] = False,
         include_links: Annotated[bool, Field(description="If true, populate the response .links field with the page's outgoing links classified as citations/navigation/external + a primary_source hint. Default false. Use when you want to follow a page's referenced sources in one step.")] = False,
-        capture_xhr: Annotated[bool, Field(description="Capture the XHR/fetch responses the page makes while rendering, into the .network field. Forces the browser tier. Use for pages whose data (prices, forecasts, tables) arrives over XHR after load and so never appears in the HTML. Auto-enabled when an AJAX shell is detected, so you rarely need to set it.")] = False,
+        capture_xhr: Annotated[bool, Field(description="Capture the XHR/fetch responses the page makes while rendering, into the .network field. Forces the browser tier. Use for pages whose data (prices, forecasts, tables) arrives over XHR after load and so never appears in the HTML. Auto-enabled when an AJAX shell is detected, so you rarely need to set it. Pass with actions=[...] to also capture XHRs fired by clicks/scroll/tab-switches (data behind an interaction).")] = False,
         capture_pattern: Annotated[Optional[str], Field(description="Regex to select which request URLs to capture (e.g. 'ajax_pub|/api/'). Only used with capture_xhr. Omit to let hound filter out analytics/ads and keep plausible data endpoints.")] = None,
         fold_captured: Annotated[bool, Field(description="Merge the primary captured XHR fragment into content instead of leaving it in .network only. Default false (content stays exactly what the page rendered).")] = False,
     ) -> ResponseModel:
@@ -2663,6 +2663,9 @@ class MasterFetchServer:
         # 3.5. actions: page interactions (click/fill/press/wait/scroll) require
         # the stealthy browser tier. Force it, bypass cache (post-action content
         # is unique to the action sequence), and pass a page_action callable.
+        # capture_xhr composes here: the response hook is live for the whole page
+        # lifetime, so XHRs fired BY the interactions are captured too. This is
+        # the path for data that only loads on click / scroll / tab-switch.
         if actions:
             if force_fetcher == "http":
                 raise ValueError("actions require the browser tier; use force_fetcher='stealthy' or omit it")
@@ -2676,6 +2679,8 @@ class MasterFetchServer:
                 proxy, timeout, network_idle, solve_cloudflare, block_webrtc,
                 hide_canvas, extra_headers, useragent, cookies, mc,
                 page_action=page_action,
+                capture_xhr=capture_xhr, capture_pattern=capture_pattern,
+                fold_captured=fold_captured,
             )
 
         # 3.6. capture_xhr needs a page that actually runs JS and issues the
@@ -2797,13 +2802,18 @@ class MasterFetchServer:
             # the one-off path where stealthy_fetch constructs the browser
             # with the requested proxy.
             ssid = None if proxy else await self._ensure_auto_session("stealthy")
+            # Interactions (page_action) depend on real layout: scroll thresholds
+            # and element visibility break when stylesheets are blocked, so the
+            # loaders that fire page 2+ never trigger. Keep resources for the
+            # interactive path; block them otherwise (faster, we strip them
+            # anyway).
             result = await self.stealthy_fetch(
                 url, extraction_type=extraction_type,
                 css_selector=css_selector, main_content_only=main_content_only,
                 use_trafilatura=use_trafilatura, headless=headless,
                 real_chrome=real_chrome, wait=wait, proxy=proxy,
                 timeout=timeout, network_idle=network_idle,
-                disable_resources=True,
+                disable_resources=(page_action is None),
                 solve_cloudflare=solve_cloudflare, block_webrtc=block_webrtc,
                 hide_canvas=hide_canvas, extra_headers=extra_headers,
                 useragent=useragent, cookies=cookies,
@@ -3205,7 +3215,7 @@ class MasterFetchServer:
                     "pages": {"type": "string", "description": "PDF only: page spec like '1-5' or '1,3,5-7'. Use table_of_contents page/end_page ranges to pick. None = all pages."},
                     "password": {"type": "string", "description": "PDF only: password for an encrypted PDF."},
                     "focus": {"type": "string", "description": "Query-focused extraction: only BM25-relevant blocks returned. Context saver on long pages. Post-cache (no re-fetch). Re-pass same focus when paginating."},
-                    "actions": {"type": "array", "items": {"type": "object", "additionalProperties": True}, "description": "Page interactions on stealthy browser AFTER load, BEFORE extraction. Forces stealthy + bypasses cache. Each item: {click:'css'}, {fill:{selector:'css',text:'x'}}, {press:'Enter'}, {wait:500}, {scroll:3}, {wait_selector:'css'}. Use for load-more, search forms, pagination, infinite scroll."},
+                    "actions": {"type": "array", "items": {"type": "object", "additionalProperties": True}, "description": "Page interactions on stealthy browser AFTER load, BEFORE extraction. Forces stealthy + bypasses cache. Each item: {click:'css'}, {fill:{selector:'css',text:'x'}}, {press:'Enter'}, {wait:500}, {scroll:3}, {wait_selector:'css'}. Use for load-more, search forms, pagination, infinite scroll. Set options.capture_xhr=true to also collect the XHR responses these interactions fire (data that only loads on click/scroll)."},
                     "options": {"type": "object", "description": "include_links (bool,false: response.links=citations/navigation/external+primary_source), include_media (bool,false: up to 20 page image URLs), capture_xhr (bool,false: capture the page's XHR responses into response.network - for pages whose data arrives over XHR; auto-enabled when an AJAX shell is detected), capture_pattern (str regex selecting which request URLs to capture), fold_captured (bool,false: merge the primary captured fragment into content instead of leaving it in network), proxy (str|dict), cookies (list), extra_headers (dict), useragent (str), wait (ms,0), network_idle (bool,SPAs), headless (bool,true), respect_robots (bool,false), real_chrome/solve_cloudflare/block_webrtc/hide_canvas/main_content_only/use_trafilatura (anti-detect tuning, good defaults, rarely needed).", "additionalProperties": True},
                 },
             },
