@@ -1,5 +1,16 @@
 # Changelog
 
+## [13.0.1] - 2026-08-03
+
+### Fixed
+
+- **Google search results returned percent-encoded URLs**: `Google.post_extract_results`
+  unwrapped Google's `/url?q=...` redirect with a string split that never
+  percent-decoded the value. Any target URL carrying its own query string
+  (`?id=42`, `?utm_source=...`) came back with `%3F` and `%3D` as literal
+  path characters — a URL that 404s. The fix uses `parse_qs` (which decodes
+  automatically), mirroring the existing `_yahoo_extract_url` path.
+
 ## [13.0.0] - 2026-07-30
 
 Hound now runs on the **MCP 2026-07-28 specification** (Python SDK 2.x),
