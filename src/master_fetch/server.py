@@ -416,6 +416,15 @@ def _is_js_shell(result: ResponseModel) -> bool:
     Used by smart_fetch to decide whether to escalate from HTTP to stealthy.
     Pre-v3.5 callers may have passed through dynamic as an intermediate step.
     """
+    # JS-shell detection is an HTML concept. Non-HTML documents (PDFs, images,
+    # JSON, feeds, plain text) cannot be JS shells, and the text-ratio
+    # heuristic below misfires on them: a scanned PDF has a large binary body
+    # but little extractable text, which is indistinguishable from an SPA shell
+    # by ratio alone. Only apply when content_type is known to be HTML; an
+    # empty/unknown content_type falls through to the existing logic.
+    ct = (result.content_type or "").split(";")[0].strip().lower()
+    if ct and ct not in ("text/html", "application/xhtml+xml"):
+        return False
     content_str = " ".join(result.content).lower().strip()
     if not content_str:
         return True  # Empty content after extraction = JS shell or blank page
