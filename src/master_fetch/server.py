@@ -250,6 +250,11 @@ class ResponseModel(BaseModel):
     # real page. Honest marking so the agent knows it may be a dated snapshot.
     source: str = Field(default="live", description="'live' (default) = fetched from the real URL. 'archive.org' = the live site hard-blocked and this content was recovered from the Internet Archive's closest snapshot (see archived_at for the snapshot date).")
     archived_at: str = Field(default="", description="ISO date of the archive.org snapshot when source='archive.org'. Empty when source='live'. The content reflects the page as it was on this date.")
+    # network: XHR bodies captured during a browser fetch. Populated when
+    # capture_xhr=true, or automatically when an AJAX shell is detected (a page
+    # whose data panels load over XHR after render). Kept OUT of `content` so
+    # extraction stays predictable; fold_captured=true merges it in instead.
+    network: Dict[str, Any] = Field(default_factory=dict, description="XHR/fetch fragments captured while rendering (only when capture_xhr=true or an AJAX shell was auto-detected): {fragments:[{url,status,content_type,size_bytes,text,is_primary,text_truncated}], primary_url, captured_count}. The fragment with is_primary=true is the page's data payload — for a page whose numbers arrive over XHR, that fragment holds them while `content` holds only boilerplate. Empty when nothing was captured.")
 
 
 class BulkResponseModel(BaseModel):
@@ -512,6 +517,41 @@ def _is_cacheable(result: ResponseModel) -> bool:
     return False
 
 
+_AJAX_SHELL_ERROR = (
+    "ajax_shell_detected: the page fills its data panels over XHR after render, "
+    "so content holds only the surrounding boilerplate"
+)
+
+
+def _apply_capture_verdict(
+    result: ResponseModel,
+    fold_captured: bool,
+    shell_detected: bool = False,
+) -> ResponseModel:
+    """Decide what a capture pass means for content/error on a result.
+
+    By default captured data stays in `network` and, when the page was an AJAX
+    shell, the result is marked so `content_ok` goes False — the agent is told
+    plainly that `content` is boilerplate and where the real data is. With
+    fold_captured the primary fragment is merged into content instead.
+    """
+    frags = (result.network or {}).get("fragments") or []
+    primary = next((f for f in frags if f.get("is_primary")), None)
+
+    if fold_captured and primary and primary.get("text"):
+        result.content = list(result.content) + [
+            f"\n\n--- captured from {primary.get('url', '')} ---\n{primary['text']}"
+        ]
+        return result
+
+    if shell_detected and not result.error:
+        if primary:
+            result.error = _AJAX_SHELL_ERROR + "; the data is in network.fragments"
+        else:
+            result.error = _AJAX_SHELL_ERROR + "; no data-bearing XHR was captured"
+    return result
+
+
 def _format_size(n: int) -> str:
     """Human-readable byte size for the summary line."""
     if not n:
@@ -567,6 +607,19 @@ def _agent_hints(result: ResponseModel) -> tuple[str, str, bool]:
         next_action = f"page truncated. Use focus='query' to extract only relevant blocks, or offset={result.next_offset} to continue paginating"
     elif err == "robots_txt_disallowed":
         next_action = "blocked by robots.txt: set options.respect_robots=false to bypass"
+    elif err.startswith("ajax_shell_detected"):
+        primary_url = (result.network or {}).get("primary_url", "")
+        if primary_url:
+            next_action = (
+                f"content is boilerplate; the page's data is in network.fragments "
+                f"(primary_url={primary_url}). Read that fragment, or fetch that URL "
+                f"directly for just the data"
+            )
+        else:
+            next_action = (
+                "page loads its data over XHR but none was captured; retry with "
+                "capture_pattern to widen the filter, or find the data endpoint"
+            )
     elif err.startswith("js_shell_detected"):
         next_action = "page is a JS shell; re-fetch auto-escalates to the stealthy browser"
     elif err.startswith("bot_challenge_detected"):
@@ -767,6 +820,10 @@ _FOCUS: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("_focus",
 # Opt-in: populate ResponseModel.media with the page's image URLs (multimodal).
 _INCLUDE_MEDIA: contextvars.ContextVar[bool] = contextvars.ContextVar("_include_media", default=False)
 _INCLUDE_LINKS: contextvars.ContextVar[bool] = contextvars.ContextVar("_include_links", default=False)
+# Set by _translate_response (the only place the raw body is still around) so
+# _auto_escalate can tell an AJAX shell from a genuinely thin page without
+# re-parsing. Task-local, like the options above.
+_AJAX_SHELL: contextvars.ContextVar[bool] = contextvars.ContextVar("_ajax_shell", default=False)
 
 
 def _smart_fetch_request_context(func):
@@ -860,6 +917,62 @@ def _extract_pdf_response(body: bytes, raw_ct: str, total_size: int, url: str,
 
 
 def _translate_response(
+    page: _ScraplingResponse,
+    extraction_type: str,
+    css_selector: Optional[str],
+    main_content_only: bool,
+    use_trafilatura: bool = False,
+    fetcher_used: str = "",
+    duration_ms: float = 0,
+) -> ResponseModel:
+    """Translate a fetched response, attaching any captured XHR fragments.
+
+    Wraps the extraction pipeline so every return path (HTML, JSON, PDF,
+    image) carries the `network` envelope when the browser captured XHR
+    bodies. Extraction itself is unchanged — captured data never touches
+    `content` here; folding it in is an explicit opt-in upstream.
+    """
+    model = _translate_response_inner(
+        page, extraction_type, css_selector, main_content_only,
+        use_trafilatura, fetcher_used, duration_ms,
+    )
+
+    # AJAX-shell verdict: the raw body is only available here. Recorded for
+    # _auto_escalate, which decides whether a capture pass is worth it.
+    try:
+        raw_ct = (getattr(page, "headers", {}) or {}).get("content-type", "")
+        if raw_ct.startswith("text/html") or (not raw_ct and model.status == 200):
+            from master_fetch.network_capture import detect_ajax_shell
+            _AJAX_SHELL.set(detect_ajax_shell(page.content, " ".join(model.content)))
+        else:
+            _AJAX_SHELL.set(False)
+    except Exception:
+        _AJAX_SHELL.set(False)
+
+    captured = getattr(page, "captured", None)
+    if captured:
+        from master_fetch.network_capture import analyze_fragment, build_network_field
+        fragments = []
+        for frag in captured:
+            body = frag.get("_body", "")
+            ct = frag.get("content_type", "")
+            analyzed = analyze_fragment(body, ct)
+            fragments.append({
+                "url": frag.get("url", ""),
+                "status": frag.get("status", 0),
+                "content_type": ct,
+                "size_bytes": frag.get("size_bytes", 0),
+                "text": analyzed["text"],
+                "from_script": analyzed["from_script"],
+                "_raw": body,
+            })
+        network = build_network_field(fragments)
+        if network:
+            model.network = network
+    return model
+
+
+def _translate_response_inner(
     page: _ScraplingResponse,
     extraction_type: str,
     css_selector: Optional[str],
@@ -2124,6 +2237,8 @@ class MasterFetchServer:
         additional_args: Optional[Dict] = None,
         session_id: Optional[str] = None,
         page_action=None,
+        capture_xhr: bool = False,
+        capture_pattern: Optional[str] = None,
     ) -> ResponseModel:
         """Stealthy fetcher with anti-bot bypass via Patchright (rebrowser-playwright fork).
 
@@ -2190,6 +2305,7 @@ class MasterFetchServer:
             allow_webgl=allow_webgl, solve_cloudflare=solve_cloudflare,
             additional_args=additional_args, session_id=session_id,
             page_action=page_action,
+            capture_xhr=capture_xhr, capture_pattern=capture_pattern,
         )
         result = bulk.results[0]
         result.duration_ms = (now() - t0) * 1000
@@ -2225,6 +2341,8 @@ class MasterFetchServer:
         additional_args: Optional[Dict] = None,
         session_id: Optional[str] = None,
         page_action=None,
+        capture_xhr: bool = False,
+        capture_pattern: Optional[str] = None,
     ) -> BulkResponseModel:
         """Async parallel stealthy fetch with browser fingerprint randomization.
 
@@ -2254,6 +2372,8 @@ class MasterFetchServer:
         :param wait_selector_state: Selector wait state.
         :param additional_args: Extra Playwright context args.
         :param session_id: Reuse existing browser session.
+        :param capture_xhr: Capture XHR/fetch bodies into each result's network field.
+        :param capture_pattern: Regex selecting which request URLs to capture.
         """
         urls = [validate_url(u) for u in urls]
         if len(urls) > MAX_BULK_URLS:
@@ -2281,6 +2401,7 @@ class MasterFetchServer:
                     wait_selector=wait_selector, wait_selector_state=wait_selector_state,
                     network_idle=network_idle, proxy=proxy, solve_cloudflare=solve_cloudflare,
                     page_action=page_action,
+                    capture_xhr=capture_xhr, capture_pattern=capture_pattern,
                 ))
                 for url in urls
             ]
@@ -2299,7 +2420,13 @@ class MasterFetchServer:
                 disable_resources=disable_resources,
                 wait_selector_state=wait_selector_state,
             ) as session:
-                timed_tasks = [_timed(session.fetch(url, page_action=page_action)) for url in urls]
+                timed_tasks = [
+                    _timed(session.fetch(
+                        url, page_action=page_action,
+                        capture_xhr=capture_xhr, capture_pattern=capture_pattern,
+                    ))
+                    for url in urls
+                ]
                 timed_responses = await gather(*timed_tasks, return_exceptions=True)
 
         results = []
@@ -2412,9 +2539,12 @@ class MasterFetchServer:
         pages: Annotated[Optional[str], Field(description="PDF only: page spec like '1-5' or '1,3,5-7' to extract a subset of pages (saves tokens/time on big PDFs). None = all pages.")] = None,
         password: Annotated[Optional[str], Field(description="PDF only: password for an encrypted PDF.")] = None,
         focus: Annotated[Optional[str], Field(description="Query-focused extraction: pass a query and only the BM25-relevant blocks (paragraphs/headings/tables) are returned, saving context on long pages. Works post-cache, so it never triggers a re-fetch. Re-pass the same focus when paginating with offset. Empty = full page.")] = None,
-        actions: Annotated[Optional[List[Dict[str, Any]]], Field(description="Page interactions run on the stealthy browser AFTER load, BEFORE extraction: [{click:'button.load-more'}, {fill:{selector:'#q', text:'x'}}, {press:'Enter'}, {wait:500}, {scroll:3}, {wait_selector:'.item'}]. Forces the stealthy tier; bypasses cache. Reaches content behind a click/form/infinite scroll.")] = None,
+        actions: Annotated[Optional[List[Dict[str, Any]]], Field(description="Page interactions run on the stealthy browser AFTER load, BEFORE extraction: [{click:'button.load-more'}, {fill:{selector:'#q', text:'x'}}, {press:'Enter'}, {wait:500}, {scroll:3}, {wait_selector:'.item'}]. Forces the stealthy tier; bypasses cache. Reaches content behind a click/form/infinite scroll. Combine with capture_xhr=true to grab the XHR responses those interactions fire (data that only loads on click/scroll/tab-switch) — the capture waits for post-interaction requests to settle.")] = None,
         include_media: Annotated[bool, Field(description="If true, populate the response .media field with up to 20 image URLs found on the page (for multimodal agents). Default false (keeps responses lean).")] = False,
         include_links: Annotated[bool, Field(description="If true, populate the response .links field with the page's outgoing links classified as citations/navigation/external + a primary_source hint. Default false. Use when you want to follow a page's referenced sources in one step.")] = False,
+        capture_xhr: Annotated[bool, Field(description="Capture the XHR/fetch responses the page makes while rendering, into the .network field. Forces the browser tier. Use for pages whose data (prices, forecasts, tables) arrives over XHR after load and so never appears in the HTML. Auto-enabled when an AJAX shell is detected, so you rarely need to set it. Pass with actions=[...] to also capture XHRs fired by clicks/scroll/tab-switches (data behind an interaction).")] = False,
+        capture_pattern: Annotated[Optional[str], Field(description="Regex to select which request URLs to capture (e.g. 'ajax_pub|/api/'). Only used with capture_xhr. Omit to let hound filter out analytics/ads and keep plausible data endpoints.")] = None,
+        fold_captured: Annotated[bool, Field(description="Merge the primary captured XHR fragment into content instead of leaving it in .network only. Default false (content stays exactly what the page rendered).")] = False,
     ) -> ResponseModel:
         """Fetch a URL (or multiple URLs) with automatic anti-bot escalation.
 
@@ -2437,6 +2567,11 @@ class MasterFetchServer:
         Signals to branch on: content_ok (real content, not a login/bot wall?), next_action
         (suggested next call), summary, page_type (article/docs/list/forum/auth_wall/paywall/...),
         content_age_days + is_stale, source_type + is_official, source + archived_at.
+
+        AJAX shells: some pages render complete-looking HTML whose data panels are
+        filled in later over XHR. Those return boilerplate in content and the real
+        data in .network (see capture_xhr) — check .network when content reads like
+        help text with no numbers.
         """
         # Bulk mode: fetch multiple URLs in parallel
         if urls is not None:
@@ -2472,6 +2607,10 @@ class MasterFetchServer:
         # actions produce post-interaction content unique to the action sequence;
         # bypass the cache so a plain (pre-action) cached copy is never served.
         if actions:
+            cache_ttl = 0
+        # Captured fragments are not part of the cached envelope, so a cache hit
+        # would silently return an empty .network. Explicit capture skips cache.
+        if capture_xhr:
             cache_ttl = 0
 
         # 1. Check robots.txt compliance
@@ -2524,6 +2663,9 @@ class MasterFetchServer:
         # 3.5. actions: page interactions (click/fill/press/wait/scroll) require
         # the stealthy browser tier. Force it, bypass cache (post-action content
         # is unique to the action sequence), and pass a page_action callable.
+        # capture_xhr composes here: the response hook is live for the whole page
+        # lifetime, so XHRs fired BY the interactions are captured too. This is
+        # the path for data that only loads on click / scroll / tab-switch.
         if actions:
             if force_fetcher == "http":
                 raise ValueError("actions require the browser tier; use force_fetcher='stealthy' or omit it")
@@ -2537,15 +2679,24 @@ class MasterFetchServer:
                 proxy, timeout, network_idle, solve_cloudflare, block_webrtc,
                 hide_canvas, extra_headers, useragent, cookies, mc,
                 page_action=page_action,
+                capture_xhr=capture_xhr, capture_pattern=capture_pattern,
+                fold_captured=fold_captured,
             )
 
+        # 3.6. capture_xhr needs a page that actually runs JS and issues the
+        # requests, so it pins the browser tier the same way actions do.
+        if capture_xhr and force_fetcher == "http":
+            raise ValueError("capture_xhr requires the browser tier; use force_fetcher='stealthy' or omit it")
+
         # 4. Force specific fetcher (explicit pin wins; uses rewritten url)
-        if force_fetcher:
+        if force_fetcher or capture_xhr:
             return await self._force_fetch(
-                url, force_fetcher, extraction_type, css_selector, main_content_only,
+                url, force_fetcher or "stealthy", extraction_type, css_selector, main_content_only,
                 use_trafilatura, cache_ttl, offset, headless, real_chrome, wait,
                 proxy, timeout, network_idle, solve_cloudflare, block_webrtc,
                 hide_canvas, extra_headers, useragent, cookies, mc,
+                capture_xhr=capture_xhr, capture_pattern=capture_pattern,
+                fold_captured=fold_captured,
             )
 
         # 5. Reddit default: skip HTTP, go straight to stealthy. www.reddit.com
@@ -2568,6 +2719,7 @@ class MasterFetchServer:
             use_trafilatura, cache_ttl, offset, headless, real_chrome, wait,
             proxy, timeout, network_idle, solve_cloudflare, block_webrtc,
             hide_canvas, extra_headers, useragent, cookies, mc,
+            fold_captured=fold_captured,
         )
 
     async def _smart_fetch_bulk(
@@ -2626,7 +2778,8 @@ class MasterFetchServer:
         headless, real_chrome, wait, proxy, timeout, network_idle,
         solve_cloudflare, block_webrtc, hide_canvas, extra_headers,
         useragent, cookies, max_chars: int = MAX_CONTENT_CHARS,
-        page_action=None,
+        page_action=None, capture_xhr: bool = False,
+        capture_pattern: Optional[str] = None, fold_captured: bool = False,
     ) -> ResponseModel:
         """Execute a forced fetcher tier and finalize the result."""
         # HTTP fetcher takes seconds; browser timeout is ms. Cap at 30s.
@@ -2649,27 +2802,81 @@ class MasterFetchServer:
             # the one-off path where stealthy_fetch constructs the browser
             # with the requested proxy.
             ssid = None if proxy else await self._ensure_auto_session("stealthy")
+            # Interactions (page_action) depend on real layout: scroll thresholds
+            # and element visibility break when stylesheets are blocked, so the
+            # loaders that fire page 2+ never trigger. Keep resources for the
+            # interactive path; block them otherwise (faster, we strip them
+            # anyway).
             result = await self.stealthy_fetch(
                 url, extraction_type=extraction_type,
                 css_selector=css_selector, main_content_only=main_content_only,
                 use_trafilatura=use_trafilatura, headless=headless,
                 real_chrome=real_chrome, wait=wait, proxy=proxy,
                 timeout=timeout, network_idle=network_idle,
-                disable_resources=True,
+                disable_resources=(page_action is None),
                 solve_cloudflare=solve_cloudflare, block_webrtc=block_webrtc,
                 hide_canvas=hide_canvas, extra_headers=extra_headers,
                 useragent=useragent, cookies=cookies,
                 session_id=ssid,
                 page_action=page_action,
+                capture_xhr=capture_xhr, capture_pattern=capture_pattern,
             )
             result.escalation_path = "direct:stealthy"
+            if capture_xhr:
+                _apply_capture_verdict(result, fold_captured)
             return await self._finalize_result(result, url, extraction_type, css_selector, cache_ttl, offset, max_chars)
+
+    async def _capture_pass(
+        self, url, extraction_type, css_selector, main_content_only,
+        use_trafilatura, cache_ttl, offset, headless, real_chrome, wait,
+        proxy, timeout, network_idle, solve_cloudflare, block_webrtc,
+        hide_canvas, extra_headers, useragent, cookies, max_chars,
+        fold_captured: bool = False,
+    ) -> Optional[ResponseModel]:
+        """Re-fetch an AJAX shell through the browser, capturing its XHRs.
+
+        Returns a finalized result when the pass produced usable fragments, or
+        None when it did not (browser unavailable, crash, nothing captured) so
+        the caller can fall back to the HTTP-tier result it already has.
+        """
+        if not _browser_deps_available():
+            return None
+        try:
+            ssid = None if proxy else await self._ensure_auto_session("stealthy")
+            result = await self.stealthy_fetch(
+                url, extraction_type=extraction_type,
+                css_selector=css_selector, main_content_only=main_content_only,
+                use_trafilatura=use_trafilatura, headless=headless,
+                real_chrome=real_chrome, wait=wait, proxy=proxy,
+                timeout=timeout, network_idle=True,
+                disable_resources=True,
+                solve_cloudflare=solve_cloudflare, block_webrtc=block_webrtc,
+                hide_canvas=hide_canvas, extra_headers=extra_headers,
+                useragent=useragent, cookies=cookies, session_id=ssid,
+                capture_xhr=True,
+            )
+        except Exception as e:
+            logger.debug("XHR capture pass failed for %s: %s", url, e)
+            return None
+
+        if not (result.network or {}).get("fragments"):
+            return None
+
+        result.escalation_path = "http→stealthy(capture)"
+        _apply_capture_verdict(result, fold_captured, shell_detected=True)
+        # Shell results carry an error by design, which keeps them out of the
+        # cache — the next call re-runs the capture instead of serving
+        # boilerplate for the whole TTL.
+        return await self._finalize_result(
+            result, url, extraction_type, css_selector, cache_ttl, offset, max_chars,
+        )
 
     async def _auto_escalate(
         self, url, extraction_type, css_selector, main_content_only,
         use_trafilatura, cache_ttl, offset, headless, real_chrome, wait,
         proxy, timeout, network_idle, solve_cloudflare, block_webrtc,
         hide_canvas, extra_headers, useragent, cookies, max_chars: int = MAX_CONTENT_CHARS,
+        fold_captured: bool = False,
     ) -> ResponseModel:
         """Auto-escalation: try HTTP first, fall back to stealthy if it fails.
 
@@ -2707,6 +2914,21 @@ class MasterFetchServer:
         # NOTE: status 0 = transport-level failure (DNS/TLS/reset/timeout),
         # NOT success - `0 < 400` must never accept a network error.
         if 200 <= result.status < 400 and not _is_js_shell(result):
+            # The HTTP tier "succeeded" but the page is a shell whose panels are
+            # filled over XHR: the text we have is boilerplate. Re-run through the
+            # browser capturing XHR so the data is recoverable. Only worth it when
+            # a browser is available; otherwise fall through with the honest error.
+            if _AJAX_SHELL.get():
+                captured_result = await self._capture_pass(
+                    url, extraction_type, css_selector, main_content_only,
+                    use_trafilatura, cache_ttl, offset, headless, real_chrome,
+                    wait, proxy, timeout, network_idle, solve_cloudflare,
+                    block_webrtc, hide_canvas, extra_headers, useragent,
+                    cookies, max_chars, fold_captured,
+                )
+                if captured_result is not None:
+                    return captured_result
+                result.error = result.error or (_AJAX_SHELL_ERROR + "; no data-bearing XHR was captured")
             result.escalation_path = "direct:http"
             return await self._finalize_result(result, url, extraction_type, css_selector, cache_ttl, offset, max_chars)
 
@@ -2743,6 +2965,10 @@ class MasterFetchServer:
 
         errors.append(f"HTTP failed (status {result.status})")
         remaining = max(timeout - int((now() - start_time) * 1000), 5000)
+        # If the HTTP tier already looked like an AJAX shell, capture during the
+        # escalation fetch we are about to make anyway rather than paying for a
+        # second browser round-trip afterwards.
+        http_flagged_shell = _AJAX_SHELL.get()
         try:
             # Playwright fixes the proxy when the browser context starts. Do not
             # route a proxied request through the shared direct auto-session.
@@ -2758,6 +2984,7 @@ class MasterFetchServer:
                 hide_canvas=hide_canvas, extra_headers=extra_headers,
                 useragent=useragent, cookies=cookies,
                 session_id=ssid,
+                capture_xhr=http_flagged_shell,
             )
         except Exception as e:
             # A browser crash (session launch failure, patchright error)
@@ -2772,6 +2999,26 @@ class MasterFetchServer:
         result.duration_ms = elapsed
 
         if 200 <= result.status < 400 and not _is_js_shell(result):
+            # _AJAX_SHELL now reflects the rendered page: a browser render can
+            # still be a shell when the panels are filled by later XHRs.
+            rendered_shell = _AJAX_SHELL.get()
+            if (result.network or {}).get("fragments"):
+                result.escalation_path = "http→stealthy(capture)"
+                _apply_capture_verdict(
+                    result, fold_captured,
+                    shell_detected=rendered_shell or http_flagged_shell,
+                )
+                return await self._finalize_result(result, url, extraction_type, css_selector, cache_ttl, offset, max_chars)
+            if rendered_shell:
+                captured_result = await self._capture_pass(
+                    url, extraction_type, css_selector, main_content_only,
+                    use_trafilatura, cache_ttl, offset, headless, real_chrome,
+                    wait, proxy, timeout, network_idle, solve_cloudflare,
+                    block_webrtc, hide_canvas, extra_headers, useragent,
+                    cookies, max_chars, fold_captured,
+                )
+                if captured_result is not None:
+                    return captured_result
             result.escalation_path = "http→stealthy"
             return await self._finalize_result(result, url, extraction_type, css_selector, cache_ttl, offset, max_chars)
 
@@ -2952,7 +3199,7 @@ class MasterFetchServer:
     _TOOL_DEFS: list[dict] = [
         {
             "name": "mcp_smart_fetch",
-            "description": "Fetch any URL or PDF. Auto anti-bot (HTTP -> stealthy). Use after smart_search to get page content - search gives URLs + snippets, smart_fetch gives the full page. \n\nPOWER FEATURES (save calls + tokens): \n- focus='query': extracts only BM25-relevant paragraphs. smart_fetch(url, focus='embedding dimension') on a 75-page paper returns only paragraphs about embeddings - one call instead of ten. Post-cache (no re-fetch). Re-pass same focus when paginating. \n- pages='9' or pages='1-5,9-12': specific PDF pages. PDFs return table_of_contents [{level,title,page,end_page}] - use page ranges to grab one section. \n- urls=['url1','url2']: parallel bulk fetch. Use when you need full page content from multiple specific URLs - one call, not N sequential ones. \n\nDECISION GUIDE: Have a URL + a specific question? focus='your question'. Have a PDF + know which page? pages='9'. Have a PDF + don't know which page? focus='your question' (BM25 finds it). Content behind click/form/scroll? actions=[{click:'button'},{fill:{selector:'#q',text:'x'}}]. Need the page's source links? include_links=true -> response.links.citations. \n\nRESPONSE SIGNALS (check before trusting content): \n- content_ok: True = real content. False = JS shell, login wall, or error - don't trust the content. \n- next_action: follow it - tells you the optimal next call (paginate, switch source, follow links). Empty = done. \n- page_type: 'list' = page links to the real content (fetch those links or smart_crawl). 'auth_wall'/'paywall' = content behind login/payment (switch sources). \n- is_truncated + next_offset: more content available. Use offset=next_offset to continue, or re-fetch with focus= to get only relevant parts. \n- content_age_days + is_stale: for current-state questions, seek newer sources if stale. \n- quality_score: PDF extraction quality 0-1. Low = garbled/CID corruption. \n\ncss_selector narrows WHERE to extract (DOM element). focus narrows WHAT to extract (relevance to query). Use both for maximum precision. DataDome/Akamai/Turnstile unbypassable -> switch sources, don't retry same URL. cache_ttl=0 forces fresh.",
+            "description": "Fetch any URL or PDF. Auto anti-bot (HTTP -> stealthy). Use after smart_search to get page content - search gives URLs + snippets, smart_fetch gives the full page. \n\nPOWER FEATURES (save calls + tokens): \n- focus='query': extracts only BM25-relevant paragraphs. smart_fetch(url, focus='embedding dimension') on a 75-page paper returns only paragraphs about embeddings - one call instead of ten. Post-cache (no re-fetch). Re-pass same focus when paginating. \n- pages='9' or pages='1-5,9-12': specific PDF pages. PDFs return table_of_contents [{level,title,page,end_page}] - use page ranges to grab one section. \n- urls=['url1','url2']: parallel bulk fetch. Use when you need full page content from multiple specific URLs - one call, not N sequential ones. \n\nDECISION GUIDE: Have a URL + a specific question? focus='your question'. Have a PDF + know which page? pages='9'. Have a PDF + don't know which page? focus='your question' (BM25 finds it). Content behind click/form/scroll? actions=[{click:'button'},{fill:{selector:'#q',text:'x'}}]. Need the page's source links? include_links=true -> response.links.citations. \n\nRESPONSE SIGNALS (check before trusting content): \n- content_ok: True = real content. False = JS shell, login wall, or error - don't trust the content. \n- next_action: follow it - tells you the optimal next call (paginate, switch source, follow links). Empty = done. \n- page_type: 'list' = page links to the real content (fetch those links or smart_crawl). 'auth_wall'/'paywall' = content behind login/payment (switch sources). \n- network: present when the page loads its data over XHR (prices, forecasts, tables). content is then boilerplate and content_ok=False; read network.fragments (the is_primary one holds the data), or re-fetch with fold_captured=true to get it in content. \n- is_truncated + next_offset: more content available. Use offset=next_offset to continue, or re-fetch with focus= to get only relevant parts. \n- content_age_days + is_stale: for current-state questions, seek newer sources if stale. \n- quality_score: PDF extraction quality 0-1. Low = garbled/CID corruption. \n\ncss_selector narrows WHERE to extract (DOM element). focus narrows WHAT to extract (relevance to query). Use both for maximum precision. DataDome/Akamai/Turnstile unbypassable -> switch sources, don't retry same URL. cache_ttl=0 forces fresh.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2968,8 +3215,8 @@ class MasterFetchServer:
                     "pages": {"type": "string", "description": "PDF only: page spec like '1-5' or '1,3,5-7'. Use table_of_contents page/end_page ranges to pick. None = all pages."},
                     "password": {"type": "string", "description": "PDF only: password for an encrypted PDF."},
                     "focus": {"type": "string", "description": "Query-focused extraction: only BM25-relevant blocks returned. Context saver on long pages. Post-cache (no re-fetch). Re-pass same focus when paginating."},
-                    "actions": {"type": "array", "items": {"type": "object", "additionalProperties": True}, "description": "Page interactions on stealthy browser AFTER load, BEFORE extraction. Forces stealthy + bypasses cache. Each item: {click:'css'}, {fill:{selector:'css',text:'x'}}, {press:'Enter'}, {wait:500}, {scroll:3}, {wait_selector:'css'}. Use for load-more, search forms, pagination, infinite scroll."},
-                    "options": {"type": "object", "description": "include_links (bool,false: response.links=citations/navigation/external+primary_source), include_media (bool,false: up to 20 page image URLs), proxy (str|dict), cookies (list), extra_headers (dict), useragent (str), wait (ms,0), network_idle (bool,SPAs), headless (bool,true), respect_robots (bool,false), real_chrome/solve_cloudflare/block_webrtc/hide_canvas/main_content_only/use_trafilatura (anti-detect tuning, good defaults, rarely needed).", "additionalProperties": True},
+                    "actions": {"type": "array", "items": {"type": "object", "additionalProperties": True}, "description": "Page interactions on stealthy browser AFTER load, BEFORE extraction. Forces stealthy + bypasses cache. Each item: {click:'css'}, {fill:{selector:'css',text:'x'}}, {press:'Enter'}, {wait:500}, {scroll:3}, {wait_selector:'css'}. Use for load-more, search forms, pagination, infinite scroll. Set options.capture_xhr=true to also collect the XHR responses these interactions fire (data that only loads on click/scroll)."},
+                    "options": {"type": "object", "description": "include_links (bool,false: response.links=citations/navigation/external+primary_source), include_media (bool,false: up to 20 page image URLs), capture_xhr (bool,false: capture the page's XHR responses into response.network - for pages whose data arrives over XHR; auto-enabled when an AJAX shell is detected), capture_pattern (str regex selecting which request URLs to capture), fold_captured (bool,false: merge the primary captured fragment into content instead of leaving it in network), proxy (str|dict), cookies (list), extra_headers (dict), useragent (str), wait (ms,0), network_idle (bool,SPAs), headless (bool,true), respect_robots (bool,false), real_chrome/solve_cloudflare/block_webrtc/hide_canvas/main_content_only/use_trafilatura (anti-detect tuning, good defaults, rarely needed).", "additionalProperties": True},
                 },
             },
             "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": True},
@@ -3225,6 +3472,7 @@ class MasterFetchServer:
                 "respect_robots", "main_content_only", "use_trafilatura",
                 "solve_cloudflare", "block_webrtc", "hide_canvas",
                 "include_media", "include_links", "force_fetcher",
+                "capture_xhr", "capture_pattern", "fold_captured",
             ))
             result = await self.smart_fetch(url=url, urls=urls, **kw)
             return [TextContent(type="text", text=result.model_dump_json())], result.model_dump()

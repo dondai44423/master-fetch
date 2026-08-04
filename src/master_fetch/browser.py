@@ -186,6 +186,53 @@ def _create_route_handler(
     return handler
 
 
+# ─── XHR capture ─────────────────────────────────────────────────────────────
+
+async def _capture_response(
+    resp: Any,
+    captured: List[Dict[str, Any]],
+    captured_bytes: List[int],
+    pattern: Optional[Any] = None,
+) -> None:
+    """Buffer an XHR/fetch body if it looks like a data fragment.
+
+    Runs inside the page's response event, so it must never raise: a failure
+    here would otherwise surface as a fetch failure. Bodies are read eagerly
+    because they are unavailable once the page closes.
+    """
+    from master_fetch.network_capture import (
+        MAX_FRAGMENT_BYTES, MAX_TOTAL_BYTES, should_capture,
+    )
+    try:
+        if len(captured) >= 64 or captured_bytes[0] >= MAX_TOTAL_BYTES:
+            return
+        request = resp.request
+        if resp.status >= 400:
+            return
+        try:
+            headers = await resp.header_values("content-type")
+            content_type = headers[0] if headers else ""
+        except Exception:
+            content_type = ""
+        if not should_capture(resp.url, request.resource_type, content_type, pattern):
+            return
+        body = await resp.body()
+        if not body or len(body) > MAX_FRAGMENT_BYTES:
+            return
+        captured_bytes[0] += len(body)
+        captured.append({
+            "url": resp.url,
+            "status": resp.status,
+            "content_type": content_type,
+            "size_bytes": len(body),
+            "_body": body.decode("utf-8", errors="replace"),
+        })
+    except Exception:
+        # Response already discarded, redirect with no body, navigation
+        # aborted mid-flight — all expected, none worth failing the fetch.
+        pass
+
+
 # ─── Cloudflare solver ───────────────────────────────────────────────────────
 
 async def _get_page_content(page: Any, max_retries: int = 20) -> str:
@@ -1191,6 +1238,8 @@ class BrowserSession:
         page_action: Optional[Callable] = None,
         page_setup: Optional[Callable] = None,
         retries: Optional[int] = None,
+        capture_xhr: bool = False,
+        capture_pattern: Optional[str] = None,
         **kwargs: Any,
     ) -> "Any":
         """Navigate to a URL and return a Response object.
@@ -1215,10 +1264,23 @@ class BrowserSession:
         actual_wait_selector = wait_selector if wait_selector is not None else self._wait_selector
         actual_wait_selector_state = wait_selector_state or self._wait_selector_state
         actual_network_idle = network_idle if network_idle is not None else self._network_idle
+        # Capture is pointless if we tear the page down before its XHRs land,
+        # so waiting for network idle is mandatory when capturing.
+        if capture_xhr:
+            actual_network_idle = True
         actual_solve_cf = solve_cloudflare if solve_cloudflare is not None else self._solve_cloudflare
         actual_page_action = page_action or self._page_action
         actual_page_setup = page_setup or self._page_setup
         actual_retries = retries if retries is not None else self._retries
+
+        # An explicit capture_pattern narrows capture to URLs the caller
+        # already knows it wants; a bad regex must not kill the fetch.
+        capture_re = None
+        if capture_xhr and capture_pattern:
+            try:
+                capture_re = re.compile(capture_pattern)
+            except re.error as e:
+                raise ValueError(f"invalid capture_pattern regex: {e}") from e
 
         # Build referer
         request_headers = {}
@@ -1250,6 +1312,10 @@ class BrowserSession:
 
                 # Response capture
                 final_response: List[Any] = [None]
+                # XHR bodies for AJAX-shell pages (capture_xhr). Bodies must be
+                # read while the page is open — after page.close() they are gone.
+                captured: List[Dict[str, Any]] = []
+                captured_bytes = [0]
                 async def _handle_response(resp: Any) -> None:
                     try:
                         if (resp.request.resource_type == "document"
@@ -1258,6 +1324,9 @@ class BrowserSession:
                             final_response[0] = resp
                     except Exception:
                         pass
+                    if capture_xhr:
+                        await _capture_response(resp, captured, captured_bytes,
+                                                capture_re)
                 page.on("response", _handle_response)
 
                 # Page setup callback
@@ -1308,6 +1377,11 @@ class BrowserSession:
                             await result
                     except Exception as e:
                         logger.warning(f"page_action callback error: {e}")
+                    # Interactions (click/scroll/tab-switch) commonly kick off
+                    # XHRs. When capturing, settle for those to land before the
+                    # page is torn down, or the fragments they carry are lost.
+                    if capture_xhr:
+                        await self._wait_for_stability(page, True)
 
                 # Wait for selector
                 if actual_wait_selector:
@@ -1334,7 +1408,7 @@ class BrowserSession:
                 # Build response
                 from master_fetch.fetcher import response_from_browser_page
                 response = await response_from_browser_page(
-                    page, first_response, final_response[0]
+                    page, first_response, final_response[0], captured=captured
                 )
 
                 # Memory cleanup: trigger Chrome's internal GC + cache drop
