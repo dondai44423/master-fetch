@@ -233,6 +233,34 @@ class TestIsJsShell:
         )
         assert _is_js_shell(result) is False
 
+    def test_pdf_large_body_low_text_not_shell(self):
+        # A scanned PDF has a large binary body but little extractable text;
+        # the HTML text-ratio heuristic must not flag it as a JS shell.
+        result = _make_result(
+            content=["OCR-extracted from scanned PDF\n[No text detected on this page.]"],
+            status=200, fetcher_used="http", total_size_bytes=13264,
+            content_type="application/pdf",
+        )
+        assert _is_js_shell(result) is False
+
+    def test_image_large_body_low_text_not_shell(self):
+        # Same shape for an OCR'd image page: large binary body, short text.
+        result = _make_result(
+            content=["short"],
+            status=200, fetcher_used="http", total_size_bytes=10000,
+            content_type="image/png",
+        )
+        assert _is_js_shell(result) is False
+
+    def test_pdf_with_charset_suffix_not_shell(self):
+        # content_type may carry parameters (e.g. 'application/pdf; qs=0.001').
+        result = _make_result(
+            content=["short"],
+            status=200, fetcher_used="http", total_size_bytes=13264,
+            content_type="application/pdf; qs=0.001",
+        )
+        assert _is_js_shell(result) is False
+
 
 # ─── Content issue detection ───────────────────────────────────────
 
@@ -240,6 +268,17 @@ class TestDetectContentIssue:
 
     def test_clean_content_no_issue(self):
         result = _make_result()
+        assert _detect_content_issue(result) == ""
+
+    def test_pdf_not_flagged_as_js_shell(self):
+        # A scanned PDF that yielded little OCR text must not be relabeled
+        # js_shell_detected by the quality annotator (regression for the
+        # PDF misclassification).
+        result = _make_result(
+            content=["OCR-extracted from scanned PDF\n[No text detected on this page.]"],
+            status=200, fetcher_used="http", total_size_bytes=13264,
+            content_type="application/pdf",
+        )
         assert _detect_content_issue(result) == ""
 
     def test_js_shell_detected(self):

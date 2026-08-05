@@ -1,5 +1,16 @@
 # Changelog
 
+## [13.1.1] - 2026-08-05
+
+### Fixed
+
+- **Scanned PDFs misclassified as JS shells**: `_is_js_shell` now skips
+  non-HTML content types (PDF, images, JSON, feeds). A scanned PDF has a
+  large binary body but little extractable text, which the text-ratio
+  heuristic could not distinguish from an SPA shell. Only applies when
+  content_type is known to be HTML; empty/unknown content_type falls
+  through to the existing logic.
+
 ## [13.1.0] - 2026-08-04
 
 ### Added
