@@ -16,6 +16,8 @@ One MCP server · one warm browser · zero accounts · runs on your machine
 [![Downloads](https://static.pepy.tech/badge/hound-mcp)](https://pepy.tech/project/hound-mcp)
 [![GitHub stars](https://img.shields.io/github/stars/dondai44423/master-fetch?style=social)](https://github.com/dondai44423/master-fetch/stargazers)
 
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/G5Y624N5RE)
+
 ```bash
 pip install hound-mcp[all] && playwright install chromium
 ```
