@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any, Dict, List, Optional, Union
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 import primp
 
@@ -454,22 +454,52 @@ class HTTPSession:
         last_error: Optional[Exception] = None
         for attempt in range(actual_retries + 1):
             try:
-                # primp's get() is synchronous, wrap in to_thread
-                def _do_get():
-                    # Build query params
-                    req_url = url
-                    if params:
-                        from urllib.parse import urlencode
-                        separator = "&" if "?" in req_url else "?"
-                        req_url = f"{req_url}{separator}{urlencode(params)}"
+                # Build initial URL with query params (only on first hop)
+                initial_url = url
+                if params:
+                    from urllib.parse import urlencode
+                    separator = "&" if "?" in initial_url else "?"
+                    initial_url = f"{initial_url}{separator}{urlencode(params)}"
+
+                # primp's get() is synchronous, wrap in to_thread.
+                # ALWAYS pass follow_redirects=False: we follow redirects
+                # manually so each hop is re-validated through the SSRF guard.
+                def _do_get(fetch_url: str):
                     return client.get(
-                        req_url,
+                        fetch_url,
                         headers=final_headers,
                         timeout=actual_timeout,
-                        follow_redirects=follow_redirects,
+                        follow_redirects=False,
                     )
 
-                resp = await asyncio.to_thread(_do_get)
+                current_url = initial_url
+                resp = await asyncio.to_thread(_do_get, current_url)
+
+                # Manual redirect following with SSRF re-validation.
+                # primp followed redirects internally without ever calling
+                # validate_url on the target, so a public URL could 302 into
+                # 127.0.0.1 and bypass the guard entirely.
+                if follow_redirects:
+                    from master_fetch.security import validate_url
+                    hops = 0
+                    while hops < max_redirects:
+                        status = resp.status_code if hasattr(resp, "status_code") else 0
+                        if not (300 <= status < 400):
+                            break
+                        raw_h = dict(resp.headers) if hasattr(resp, "headers") else {}
+                        location = ""
+                        for k, v in raw_h.items():
+                            if k.lower() == "location":
+                                location = v
+                                break
+                        if not location:
+                            break
+                        new_url = urljoin(current_url, location)
+                        # Re-validate each redirect hop through the SSRF guard
+                        await asyncio.to_thread(validate_url, new_url)
+                        resp = await asyncio.to_thread(_do_get, new_url)
+                        current_url = new_url
+                        hops += 1
 
                 # Parse encoding from content-type
                 # Normalize header names to lowercase: primp/servers vary in
@@ -496,7 +526,7 @@ class HTTPSession:
                         pass
 
                 return Response(
-                    url=str(resp.url) if hasattr(resp, "url") else url,
+                    url=str(resp.url) if hasattr(resp, "url") else current_url,
                     body=resp.content if hasattr(resp, "content") else b"",
                     status=resp.status_code if hasattr(resp, "status_code") else 0,
                     headers=resp_headers,
@@ -506,6 +536,11 @@ class HTTPSession:
                 )
 
             except Exception as e:
+                # SecurityError (SSRF guard) must not be retried —
+                # a blocked redirect target should fail fast.
+                from master_fetch.security import SecurityError
+                if isinstance(e, SecurityError):
+                    raise
                 last_error = e
                 if attempt < actual_retries:
                     logger.warning(

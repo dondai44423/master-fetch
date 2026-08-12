@@ -1,5 +1,31 @@
 # Changelog
 
+## [13.1.2] - 2026-08-12
+
+### Security
+
+- **SSRF filter bypass via HTTP redirect (CWE-918, High)**: The HTTP fetcher
+  (primp) followed redirects internally without re-validating the redirect
+  target through `validate_url`. A public URL that 302-redirected to
+  `http://127.0.0.1/` bypassed the SSRF guard entirely — internal services,
+  admin panels, and cloud metadata endpoints became readable through the
+  tool's normal output. Fix: primp now always gets `follow_redirects=False`;
+  the fetcher reads the `Location` header, re-validates each hop through
+  `validate_url` (with DNS resolution), and re-issues the request manually,
+  capped at 5 hops (was 30). `SecurityError` propagates immediately without
+  retry.
+
+- **SSRF guard DNS-blind bypass (CWE-918, High)**: `validate_url` checked
+  literal IP addresses against private network ranges but never resolved
+  DNS. Any hostname that resolved into private space (e.g. `localtest.me` →
+  `127.0.0.1`) passed validation. Fix: `validate_url` now resolves the
+  hostname via `getaddrinfo` and rejects the request if any A/AAAA record
+  falls in a private network range. This is a partial mitigation — DNS
+  rebinding (TOCTOU between validator resolution and fetcher connection)
+  requires IP pinning or network-layer egress filtering for complete closure.
+
+  Reported by Marwan Abouid (GitHub: marwan1265). 10 regression tests added.
+
 ## [13.1.1] - 2026-08-05
 
 ### Fixed

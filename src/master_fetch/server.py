@@ -1880,7 +1880,7 @@ class MasterFetchServer:
         cookies: Optional[Dict[str, str]] = None,
         timeout: Optional[int | float] = 30,
         follow_redirects: FollowRedirects = "safe",
-        max_redirects: int = 30,
+        max_redirects: int = 5,
         retries: Optional[int] = 3,
         retry_delay: Optional[int] = 1,
         proxy: Optional[str] = None,
@@ -1905,7 +1905,7 @@ class MasterFetchServer:
         :param cookies: Request cookies.
         :param timeout: Timeout in seconds (default 30).
         :param follow_redirects: Redirect policy: 'safe', True, or False.
-        :param max_redirects: Max redirects (default 30).
+        :param max_redirects: Max redirects (default 5).
         :param retries: Retry attempts (default 3).
         :param retry_delay: Seconds between retries (default 1).
         :param proxy: Proxy URL.
@@ -1946,7 +1946,7 @@ class MasterFetchServer:
         cookies: Optional[Dict[str, str]] = None,
         timeout: Optional[int | float] = 30,
         follow_redirects: FollowRedirects = "safe",
-        max_redirects: int = 30,
+        max_redirects: int = 5,
         retries: Optional[int] = 3,
         retry_delay: Optional[int] = 1,
         proxy: Optional[str] = None,
@@ -1970,7 +1970,7 @@ class MasterFetchServer:
         :param cookies: Request cookies.
         :param timeout: Timeout in seconds (default 30).
         :param follow_redirects: Redirect policy.
-        :param max_redirects: Max redirects (default 30).
+        :param max_redirects: Max redirects (default 5).
         :param retries: Retry attempts (default 3).
         :param retry_delay: Seconds between retries (default 1).
         :param proxy: Proxy URL.
