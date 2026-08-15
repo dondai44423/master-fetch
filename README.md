@@ -63,7 +63,7 @@ Same prompt, three tools. Hound does the whole thing on its own, search + fetch 
 - 🐳 **Docker support**: multi-stage Dockerfile, docker-compose with shm_size 1gb, non-root user, healthcheck. By @imonlinux.
 - 🧪 **673 tests**.
 
- NOTE!: I am currently working on DonSeTch (hound replacement) Similar to what i did with bladebro for goshawk, I will keep updating hound in the mean time, here is the project link: https://github.com/dondai44423/donsetch, currently in BETA, dont use it now, its nearly done, i am doing final pahse of testing, it will be out soon.
+ NOTE!: The Hound Replacement is out: https://github.com/dondai44423/donsetch, if you use hound right now, i suggest you switch to donsetch, its better, the first stable version is out, its new, so maybe there are some hidden issues i didnt fix, but the main stuff works as of now.
 
 
 
