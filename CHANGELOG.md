@@ -1,5 +1,32 @@
 # Changelog
 
+## [13.2.0] - 2026-08-25
+
+### Added
+
+- **`?stateless=true` query param for HTTP transport**: when present in the
+  query string, a per-request `StreamableHTTPSessionManager` with
+  `stateless=True` is created instead of the shared stateful manager. Default
+  behavior is unchanged. (PR #3 by paulrichmond173-prog)
+
+### Fixed
+
+- **MCP 2026-07-28 stateless spec conformance**: the server now implements
+  `server/discover` (required by the 2026-07-28 spec) and accepts requests
+  without an `initialize` handshake. Previously the server returned "Method not
+  found" for `server/discover` and rejected version-less `tools/list` with
+  "Invalid request parameters". The server is now a dual-era server: legacy
+  clients that send `initialize` get the handshake path; modern clients get
+  stateless mode.
+  - Pinned `mcp>=2.1.1` (has the `server/discover` handler).
+  - `_INIT_EXEMPT` patched to include all spec methods (stateless mode disables
+    the initialization gate; legacy clients still send `initialize` by
+    convention).
+  - `validate_client_request` and `serialize_server_result` patched to fall
+    back to `LATEST_PROTOCOL_VERSION` (2026-07-28) for methods that only exist
+    in the 2026-07-28 surface (e.g. `server/discover`).
+  - Default `_meta` injected for stateless clients that omit it entirely.
+
 ## [13.1.2] - 2026-08-12
 
 ### Security

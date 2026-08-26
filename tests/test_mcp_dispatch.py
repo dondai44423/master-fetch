@@ -129,3 +129,137 @@ async def test_tools_call_error_becomes_is_error_result_not_protocol_error():
         result = await client.call_tool("mcp_smart_search", {"max_results": 3})
     assert result.is_error
     assert "query" in result.content[0].text
+
+
+# ─── MCP 2026-07-28 stateless spec conformance regression tests ──────────
+
+class TestStatelessConformance:
+    """The 2026-07-28 spec is stateless: no initialize handshake.
+    server/discover MUST be callable without initialize, and version-less
+    requests must be served on the default version."""
+
+    @pytest.mark.asyncio
+    async def test_server_discover_without_initialize(self):
+        """server/discover must respond without prior initialize (2026-07-28 spec)."""
+        from master_fetch.server import MasterFetchServer
+        from mcp import Client
+        from mcp.types import DiscoverResult
+
+        srv = MasterFetchServer()
+        server = srv.build_mcp_server()
+        async with Client(server) as client:
+            result = await client.session.send_discover("2026-07-28")
+            assert "supportedVersions" in result or "supported_versions" in result, \
+                f"expected supportedVersions in result: {result}"
+
+    @pytest.mark.asyncio
+    async def test_tools_list_without_initialize_via_stdio(self):
+        """tools/list must respond without prior initialize (stateless mode).
+        Sends a raw JSON-RPC tools/list without initialize through stdio."""
+        import json, subprocess, sys, threading, time
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "master_fetch.server"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+        lines = []
+        threading.Thread(target=lambda: [lines.append(l) for l in proc.stdout], daemon=True).start()
+
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n")
+        proc.stdin.flush()
+        time.sleep(3)
+        proc.kill()
+
+        found = False
+        for line in lines:
+            try:
+                msg = json.loads(line)
+                if msg.get("id") == 1 and "result" in msg:
+                    tools = msg["result"].get("tools", [])
+                    assert len(tools) > 0, "expected tools in result"
+                    found = True
+            except (json.JSONDecodeError, KeyError):
+                pass
+        assert found, "tools/list without initialize returned no result"
+
+    @pytest.mark.asyncio
+    async def test_server_discover_handler_registered(self):
+        """build_mcp_server must register the server/discover handler."""
+        from master_fetch.server import MasterFetchServer
+
+        srv = MasterFetchServer()
+        server = srv.build_mcp_server()
+        handler = server.get_request_handler("server/discover")
+        assert handler is not None, "server/discover handler not registered"
+
+    @pytest.mark.asyncio
+    async def test_init_exempt_includes_all_spec_methods(self):
+        """_INIT_EXEMPT must include all spec methods for stateless mode."""
+        from mcp.server import runner
+        from mcp_types.methods import SPEC_CLIENT_METHODS
+
+        # build_mcp_server must have been called to apply the patch
+        from master_fetch.server import MasterFetchServer
+        srv = MasterFetchServer()
+        srv.build_mcp_server()
+
+        assert "server/discover" in runner._INIT_EXEMPT
+        assert "tools/list" in runner._INIT_EXEMPT
+        assert runner._INIT_EXEMPT == frozenset(SPEC_CLIENT_METHODS)
+
+    @pytest.mark.asyncio
+    async def test_validate_client_request_falls_back_to_latest(self):
+        """validate_client_request must fall back to LATEST_PROTOCOL_VERSION
+        for methods that only exist in the 2026-07-28 surface."""
+        import mcp_types.methods as mt
+        from mcp.server import runner
+        from master_fetch.server import MasterFetchServer
+
+        srv = MasterFetchServer()
+        srv.build_mcp_server()  # applies the patch
+
+        # server/discover doesn't exist for 2025-11-25, should fall back
+        try:
+            mt.validate_client_request("server/discover", "2025-11-25", {})
+        except Exception:
+            pytest.fail("validate_client_request should fall back to 2026-07-28")
+
+    @pytest.mark.asyncio
+    async def test_initialize_still_works_backward_compat(self):
+        """Legacy clients that send initialize must still work."""
+        import json, subprocess, sys, threading, time
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "master_fetch.server"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+        )
+        lines = []
+        threading.Thread(target=lambda: [lines.append(l) for l in proc.stdout], daemon=True).start()
+
+        proc.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "1.0"},
+            },
+        }) + "\n")
+        proc.stdin.flush()
+        time.sleep(3)
+        proc.kill()
+
+        found = False
+        for line in lines:
+            try:
+                msg = json.loads(line)
+                if msg.get("id") == 1 and "result" in msg:
+                    pv = msg["result"].get("protocolVersion", "")
+                    assert pv in ("2025-11-25", "2025-06-18", "2025-03-26"), \
+                        f"unexpected protocolVersion: {pv}"
+                    found = True
+            except (json.JSONDecodeError, KeyError):
+                pass
+        assert found, "initialize returned no result"

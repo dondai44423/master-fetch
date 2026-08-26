@@ -3296,14 +3296,68 @@ class MasterFetchServer:
         in-process (mcp Client(server)) instead of spawning stdio.
         """
         from mcp.server import Server, ServerRequestContext
+        from mcp.server import runner as _runner
         from mcp.types import (
             CallToolRequestParams,
             CallToolResult,
+            LATEST_PROTOCOL_VERSION,
             ListToolsResult,
             PaginatedRequestParams,
             TextContent,
             Tool,
         )
+        from mcp_types.methods import (
+            CLIENT_REQUESTS,
+            SPEC_CLIENT_METHODS,
+            validate_client_request as _orig_validate,
+        )
+
+        # ── 2026-07-28 stateless spec conformance patches ────────────────
+        # The MCP SDK 2.1.1 runner still defaults to the legacy 2025-11-25
+        # version and enforces an `initialize` handshake gate. The 2026-07-28
+        # spec is stateless: no handshake, `server/discover` MUST be callable
+        # without initialization, and version-less requests should be served.
+        # These patches make hound a dual-era server: legacy clients that send
+        # `initialize` get the handshake path; modern clients get stateless.
+
+        # 1. Allow server/discover (and all spec methods) without prior initialize.
+        _runner._INIT_EXEMPT = frozenset(SPEC_CLIENT_METHODS)
+
+        # 2. Fall back to LATEST_PROTOCOL_VERSION for methods that only exist
+        #    in the 2026-07-28 surface (e.g. server/discover). Without this,
+        #    validate_client_request("server/discover", "2025-11-25", params)
+        #    raises KeyError -> METHOD_NOT_FOUND.
+        if not getattr(_orig_validate, "_hound_patched", False):
+            from mcp_types.methods import serialize_server_result as _orig_serialize
+
+            def _patched_validate(method, version, params, **kw):
+                # The 2026-07-28 spec says a version-less request is served on
+                # the default. Inject _meta defaults when missing so validation
+                # passes for stateless clients that omit _meta entirely.
+                if params is not None and "_meta" not in (params or {}):
+                    params = {
+                        **(params or {}),
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": LATEST_PROTOCOL_VERSION,
+                            "io.modelcontextprotocol/clientCapabilities": {},
+                        },
+                    }
+                try:
+                    return _orig_validate(method, version, params, **kw)
+                except KeyError:
+                    return _orig_validate(method, LATEST_PROTOCOL_VERSION, params, **kw)
+            _patched_validate._hound_patched = True
+
+            def _patched_serialize(method, version, data, **kw):
+                try:
+                    return _orig_serialize(method, version, data, **kw)
+                except KeyError:
+                    return _orig_serialize(method, LATEST_PROTOCOL_VERSION, data, **kw)
+
+            import mcp_types.methods as _mt
+            _mt.validate_client_request = _patched_validate
+            _mt.serialize_server_result = _patched_serialize
+            _runner._methods = _mt
 
         # ── list_tools: return hand-crafted minimal definitions ──────
         async def handle_list_tools(
