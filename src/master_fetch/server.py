@@ -3407,6 +3407,19 @@ class MasterFetchServer:
 
             class _StreamableHTTPASGIApp:
                 async def __call__(self, scope, receive, send):
+                    # ?stateless=true query param: skip MCP session tracking.
+                    # The upstream MCP SDK's StreamableHTTPSessionManager
+                    # exposes stateless=True but the lifecycle binds a single
+                    # instance, so we create a per-request stateless manager
+                    # here. Default stateful behavior is unchanged when the
+                    # query param is absent or any other value.
+                    query = scope.get("query_string", b"").decode("latin-1")
+                    params = {kv.split("=", 1)[0]: (kv.split("=", 1)[1] if "=" in kv else "") for kv in query.split("&") if kv}
+                    if params.get("stateless", "").lower() == "true":
+                        stateless_manager = StreamableHTTPSessionManager(app=server, stateless=True)
+                        async with stateless_manager.run():
+                            await stateless_manager.handle_request(scope, receive, send)
+                        return
                     await manager.handle_request(scope, receive, send)
 
             @asynccontextmanager
