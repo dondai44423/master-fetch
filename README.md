@@ -1,3 +1,22 @@
+> [!WARNING]
+> # 🚨 Hound is abandoned
+>
+> **As of today, Hound is no longer maintained.** It still works for existing
+> users, but it will not receive further updates.
+>
+> **DonSeTch is the direct upgrade:** https://github.com/dondai44423/donsetch
+>
+> Written from scratch in Rust, single binary, faster, more reliable, and
+> self-improving fetch. Better in nearly every metric. Switch now:
+>
+> ```bash
+> npm install -g donsetch        # any platform, prebuilt binary
+> # or
+> pi install npm:donsetch        # Pi agent native extension
+> # or
+> brew tap dondai44423/donsetch && brew install donsetch
+> ```
+
 <div align="center">
 
 <img src="https://raw.githubusercontent.com/dondai44423/master-fetch/master/docs/hound-logo.png" alt="Hound logo" width="128">
